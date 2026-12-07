@@ -396,6 +396,11 @@ def measure_sources(
     pixel scale that cannot be determined at all (see
     :func:`pixel_scale_arcsec`).
     """
+    # A header without CTYPE cards (an unsolved frame) still yields a WCS object, but a
+    # non-celestial one: its sky_centroid is a plain list and its "pixel scale" is 3600"/px.
+    # Treat it as no WCS at all.
+    if wcs is not None and not wcs.has_celestial:
+        wcs = None
     sci = np.asarray(sci)
     err = np.asarray(err)
     dq = np.asarray(dq)
