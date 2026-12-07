@@ -328,3 +328,75 @@ def test_solve_frame_end_to_end_on_mini_sample():
     assert solution.rms_arcsec is not None
     assert solution.rms_arcsec <= 0.3
     assert solution.index_series == "5200"
+
+
+# --------------------------------------------------------------------------
+# frame_budget_s inside a single solve
+# --------------------------------------------------------------------------
+
+
+def _slow_attempt(*_args, **_kwargs):
+    import time
+
+    time.sleep(60)
+
+
+def test_bounded_solve_kills_a_solve_that_outlives_the_budget(monkeypatch):
+    import time
+
+    monkeypatch.setattr(solve_mod, "_attempt_solve", _slow_attempt)
+    t0 = time.monotonic()
+    with pytest.raises(solve_mod._BudgetExceeded):
+        solve_mod._attempt_solve_bounded(
+            None, (), None, position_hint=None, sip_order=2, timeout_s=0.5
+        )
+    assert time.monotonic() - t0 < 10
+
+
+def test_bounded_solve_returns_the_child_result_and_reraises_errors(monkeypatch):
+    monkeypatch.setattr(solve_mod, "_attempt_solve", lambda *_a, **_k: {"logodds": 42.0})
+    got = solve_mod._attempt_solve_bounded(
+        None, (), None, position_hint=None, sip_order=2, timeout_s=30
+    )
+    assert got == {"logodds": 42.0}
+
+    def boom(*_a, **_k):
+        raise ValueError("bad stars")
+
+    monkeypatch.setattr(solve_mod, "_attempt_solve", boom)
+    with pytest.raises(RuntimeError, match="ValueError: bad stars"):
+        solve_mod._attempt_solve_bounded(
+            None, (), None, position_hint=None, sip_order=2, timeout_s=30
+        )
+    # no budget: called in-process
+    with pytest.raises(ValueError):
+        solve_mod._attempt_solve_bounded(
+            None, (), None, position_hint=None, sip_order=2, timeout_s=None
+        )
+
+
+def test_solve_frame_honours_the_budget_inside_a_solve(monkeypatch, tmp_path):
+    import time
+
+    stars = tuple(
+        DetectedStar(x=float(i), y=float(i), flux=1.0, peak=1.0, sharpness=0.5, roundness=0.0)
+        for i in range(10)
+    )
+    monkeypatch.setattr(solve_mod, "_select_index_files", lambda *_a: (object(), "test", (5,)))
+    monkeypatch.setattr(solve_mod, "detect_stars_for_rung", lambda *_a, **_k: stars)
+    monkeypatch.setattr(solve_mod, "_attempt_solve", _slow_attempt)
+    sci = np.random.default_rng(0).normal(100.0, 5.0, (200, 200)).astype(np.float32)
+    dq = np.zeros(sci.shape, dtype=np.int32)
+    t0 = time.monotonic()
+    solution = solve_mod.solve_frame(
+        sci,
+        dq,
+        ra_deg=150.0,
+        dec_deg=-10.0,
+        pixel_scale_arcsec=0.5,
+        seeing_fwhm_arcsec=4.0,
+        settings=_settings(index_dir=str(tmp_path), frame_budget_s=1.0),
+    )
+    assert time.monotonic() - t0 < 15
+    assert solution.solved is False
+    assert "frame_budget_s" in solution.failure_reason

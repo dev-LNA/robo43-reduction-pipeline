@@ -347,3 +347,19 @@ def test_measure_sources_bounds_the_kron_radius(monkeypatch):
     assert result.n_sources >= 1
     assert built
     assert np.all(np.atleast_1d(built[-1].kron_radius.value) <= 6.0)
+
+
+def test_non_celestial_wcs_is_treated_as_no_wcs():
+    """An unsolved frame (no CTYPE cards) gives a non-celestial WCS: photometry must not crash
+    on ``sky_centroid`` and must not take its 3600"/px "scale"; RA/Dec come out NaN."""
+    sci, err, dq = _frame_with_star()
+    header = _header()
+    wcs = WCS(fits.Header({"NAXIS": 2, "NAXIS1": SHAPE[1], "NAXIS2": SHAPE[0]}))
+    assert not wcs.has_celestial
+    result = measure_sources(
+        sci, err, dq, header=header, settings=_settings(), profile=_profile(), wcs=wcs
+    )
+    assert result.n_sources >= 1
+    assert np.all(np.isnan(result.table["ALPHA_J2000"]))
+    i = _brightest_row(result)
+    assert result.table["FLUX_AUTO"][i] == pytest.approx(TRUE_FLUX, rel=0.05)

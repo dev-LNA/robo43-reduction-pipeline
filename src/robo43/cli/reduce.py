@@ -212,6 +212,26 @@ def _init_science_worker(
     _worker_changelog_lock = changelog_lock
 
 
+#: Raw-file extensions stripped (case-insensitively, longest first) to form the product name.
+_RAW_SUFFIXES = (".fits.fz", ".fits.gz", ".fit.fz", ".fit.gz", ".fits", ".fit", ".fts")
+
+
+def proc_filename(raw_path: str | Path) -> str:
+    """``<raw name without its FITS extension>_proc.fits``.
+
+    Only the extension is removed: ROBO43 raw names carry dots of their own
+    (``..._V-Bessel_2.00s_0000.fits``), and dropping everything after the last
+    dot of the stem loses the exposure time and sequence number, so two frames
+    of the same second would map to the same product.
+    """
+    name = Path(raw_path).name
+    lower = name.lower()
+    for suffix in _RAW_SUFFIXES:
+        if lower.endswith(suffix):
+            name = name[: -len(suffix)]
+            break
+    return f"{name}_proc.fits"
+
 def reduce_frame_worker(sci_meta: FrameMeta) -> tuple[dict[str, Any], int]:
     """Reduce one science frame, using the module-level globals set by
     ``_init_science_worker`` (pooled run) or directly by ``_run`` (serial
@@ -245,11 +265,7 @@ def reduce_frame_worker(sci_meta: FrameMeta) -> tuple[dict[str, Any], int]:
         )
 
         # Determine output filename
-        raw_stem = sci_meta.path.stem.rsplit(".", 1)[0]  # Remove .fits if present
-        if raw_stem.endswith(".fit"):
-            raw_stem = raw_stem[:-4]
-        proc_filename = f"{raw_stem}_proc.fits"
-        proc_path = outdir_path / proc_filename
+        proc_path = outdir_path / proc_filename(sci_meta.path)
 
         # Write product
         try:

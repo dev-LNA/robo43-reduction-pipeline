@@ -18,12 +18,20 @@ point every path already exists and the call is a pure no-op lookup, e.g.
 0.1-0.2 s to build a :class:`astrometry.Solver`). Built solvers are cached
 module-level, keyed by ``(index_dir, series name, frozenset(scales))``, so
 that one-time cost is paid at most once per process.
+
+``astrometry.frame_budget_s`` is enforced *inside* a solve as well as between
+rungs: the ``astrometry`` package offers no way to interrupt a running
+``Solver.solve`` (its log-odds callback fires only when a match is found), and a
+blind solve of a sparse field can run for hours.  Each attempt therefore runs in
+a forked child process (which inherits the already-loaded solver), and the
+child is killed when the remaining budget runs out.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import logging
+import multiprocessing
 import threading
 import time
 import warnings
@@ -225,6 +233,64 @@ def _capped_rung(rung: DetectionRung, cap: int) -> DetectionRung:
     return rung
 
 
+class _BudgetExceeded(Exception):
+    """A solve was killed because ``astrometry.frame_budget_s`` ran out."""
+
+
+def _solve_in_child(conn: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
+    try:
+        conn.send(("ok", _attempt_solve(*args, **kwargs)))
+    except BaseException as exc:  # reported to the parent, which re-raises
+        conn.send(("error", f"{type(exc).__name__}: {exc}"))
+    finally:
+        conn.close()
+
+
+def _attempt_solve_bounded(
+    solver: astrometry.Solver,
+    stars: tuple[DetectedStar, ...],
+    size_hint: astrometry.SizeHint,
+    *,
+    position_hint: astrometry.PositionHint | None,
+    sip_order: int,
+    timeout_s: float | None,
+) -> astrometry.Match | None:
+    """:func:`_attempt_solve`, killed after ``timeout_s`` seconds (``None``: no limit).
+
+    Raises :class:`_BudgetExceeded` on timeout.  The solve runs in a forked child so it
+    can be killed; ``fork`` shares the loaded index files copy-on-write.
+    """
+    args = (solver, stars, size_hint)
+    kwargs = {"position_hint": position_hint, "sip_order": sip_order}
+    if timeout_s is None:
+        return _attempt_solve(*args, **kwargs)
+    if timeout_s <= 0:
+        raise _BudgetExceeded
+    ctx = multiprocessing.get_context("fork")
+    receiver, sender = ctx.Pipe(duplex=False)
+    with warnings.catch_warnings():
+        # Python >= 3.12 warns about fork() in a multi-threaded process; the child only
+        # runs the solver and sends one message back, it never touches the parent's locks.
+        warnings.simplefilter("ignore", DeprecationWarning)
+        child = ctx.Process(target=_solve_in_child, args=(sender, args, kwargs), daemon=True)
+        child.start()
+    sender.close()
+    try:
+        if not receiver.poll(timeout_s):
+            child.kill()
+            raise _BudgetExceeded
+        try:
+            status, payload = receiver.recv()
+        except EOFError:
+            status, payload = "error", f"solver process died (exit code {child.exitcode})"
+    finally:
+        receiver.close()
+        child.join()
+    if status == "error":
+        raise RuntimeError(payload)
+    return payload
+
+
 def _attempt_solve(
     solver: astrometry.Solver,
     stars: tuple[DetectedStar, ...],
@@ -420,11 +486,20 @@ def solve_frame(
     last_stars: tuple[DetectedStar, ...] = ()
     last_failed: AstrometrySolution | None = None
 
+    def remaining_s() -> float | None:
+        if not settings.frame_budget_s:
+            return None
+        return settings.frame_budget_s - (time.monotonic() - start)
+
+    budget_reason = (
+        f"astrometry.frame_budget_s ({settings.frame_budget_s:g} s) exceeded "
+        "before every rung was tried"
+    )
+
     for rung_index, rung in enumerate(FALLBACK_LADDER):
-        if settings.frame_budget_s and (time.monotonic() - start) > settings.frame_budget_s:
-            return _unsolved(
-                reason="astrometry.frame_budget_s exceeded before every rung was tried"
-            )
+        left = remaining_s()
+        if left is not None and left <= 0:
+            return _unsolved(reason=budget_reason, n_detected=len(last_stars))
 
         stars = detect_stars_for_rung(
             sci,
@@ -440,9 +515,17 @@ def solve_frame(
         last_stars = stars
 
         blind = position_hint is None
-        match = _attempt_solve(
-            solver, stars, size_hint, position_hint=position_hint, sip_order=settings.sip_order
-        )
+        try:
+            match = _attempt_solve_bounded(
+                solver,
+                stars,
+                size_hint,
+                position_hint=position_hint,
+                sip_order=settings.sip_order,
+                timeout_s=remaining_s(),
+            )
+        except _BudgetExceeded:
+            return _unsolved(reason=budget_reason, n_detected=len(stars))
         if match is not None:
             solution = _build_solution(
                 match,
@@ -462,9 +545,22 @@ def solve_frame(
         logger.info(
             "astrometry: hinted solve failed on every rung; retrying blind (no position hint)"
         )
-        match = _attempt_solve(
-            solver, last_stars, size_hint, position_hint=None, sip_order=settings.sip_order
-        )
+        try:
+            match = _attempt_solve_bounded(
+                solver,
+                last_stars,
+                size_hint,
+                position_hint=None,
+                sip_order=settings.sip_order,
+                timeout_s=remaining_s(),
+            )
+        except _BudgetExceeded:
+            if last_failed is not None:
+                return last_failed
+            return _unsolved(
+                reason=f"{budget_reason} (killed during the blind retry)",
+                n_detected=len(last_stars),
+            )
         if match is not None:
             solution = _build_solution(
                 match,
