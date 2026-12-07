@@ -962,3 +962,21 @@ def test_compose_static_mask_sources_and_reuse(tmp_path):
     before = (both / "mask.fits").stat().st_mtime_ns
     _compose_static_mask(both, settings)
     assert (both / "mask.fits").stat().st_mtime_ns == before
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (
+            "2025-08-22_18-37-31_B-Bessel_2.00s_0000.fits",
+            "2025-08-22_18-37-31_B-Bessel_2.00s_0000_proc.fits",
+        ),
+        ("frame_0.10s_0001.FIT", "frame_0.10s_0001_proc.fits"),
+        ("MC0087.fits.fz", "MC0087_proc.fits"),
+        ("science_R_1.fits", "science_R_1_proc.fits"),
+    ],
+)
+def test_proc_filename_keeps_dots_in_the_raw_name(raw, expected):
+    from robo43.cli.reduce import proc_filename
+
+    assert proc_filename(Path("/data") / raw) == expected
