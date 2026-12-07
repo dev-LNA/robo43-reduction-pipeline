@@ -170,6 +170,20 @@ reject_sigma = 3.0
 combine = "weighted_mean"
 min_frames = 2
 
+[colour]
+# Colour composites, `robo43 colour` (robo43.products.colour). Not part of the PIPECFG hash.
+low_percentile = 5.0
+high_percentile = 99.0
+stretch = 1.0
+q = 20.0
+rgb_weights = [1.0, 1.0, 1.0]
+smooth_sigma = 0.0
+match_psf = false
+fwhm_fit_size = 11
+fwhm_max_stars = 40
+dpi = 180
+print_dpi = 300
+
 [diagnostics]
 level = "summary"
 decimate = 4

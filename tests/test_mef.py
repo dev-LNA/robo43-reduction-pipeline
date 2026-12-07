@@ -20,7 +20,7 @@ from robo43.config import load_settings
 from robo43.instruments.profile import InstrumentLayout, InstrumentProfile
 from robo43.io.meta import FieldOrigin, FrameMeta, Source
 from robo43.products.dq import DQ_DTYPE
-from robo43.products.mef import ReducedProduct, calibration_cards
+from robo43.products.mef import ReducedProduct, calibration_cards, coadd_cards
 from robo43.provenance import apply_cards, sha256_file
 
 
@@ -232,3 +232,20 @@ def test_missing_catalog_is_graceful(tmp_path):
 
     assert result.catalog is None
     assert result.catalog_header is None
+
+
+def test_coadd_cards_emits_ncombine_and_texptime():
+    cards = coadd_cards(n_combine=5, total_exptime=450.0)
+    assert [c[0] for c in cards] == ["NCOMBINE", "TEXPTIME"]
+    assert cards[0][1] == 5
+    assert cards[1][1] == 450.0
+    header = fits.Header()
+    apply_cards(header, cards)
+    assert header["NCOMBINE"] == 5
+    assert header["TEXPTIME"] == 450.0
+
+
+def test_coadd_cards_omits_none():
+    assert coadd_cards() == []
+    assert [c[0] for c in coadd_cards(n_combine=3)] == ["NCOMBINE"]
+    assert [c[0] for c in coadd_cards(total_exptime=60.0)] == ["TEXPTIME"]

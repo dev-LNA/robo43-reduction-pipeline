@@ -38,6 +38,7 @@ __all__ = [
     "AstrometrySettings",
     "CalibSettings",
     "CoaddSettings",
+    "ColourSettings",
     "DatabaseSettings",
     "DiagnosticsSettings",
     "ForcedSettings",
@@ -56,6 +57,7 @@ DIAGNOSTIC_LEVELS = ("none", "summary", "full")
 COMBINE_METHODS = ("mean", "median")
 CATALOG_FORMATS = ("mef", "ldac", "both")
 COADD_SCALINGS = ("exptime", "starflux", "none")
+COADD_COMBINES = ("weighted_mean", "median")
 GAIA_CATALOGS = ("vizier", "esa")
 
 #: The sections whose values can change the numbers in a product.  These, and
@@ -373,6 +375,39 @@ class CoaddSettings:
 
 
 @dataclass(frozen=True, slots=True)
+class ColourSettings:
+    """Colour composites (``robo43 colour``): stretch, channel weights, output resolution.
+
+    Deliberately **not** part of :data:`SCIENCE_SECTIONS`, like ``forced``: a composite is a
+    presentation product, and adding a section there would change ``Settings.config_hash``
+    (``PIPECFG``) of every existing product.  ``robo43 colour`` records its parameters in the
+    JSON sidecar and the FITS cube header instead.
+    """
+
+    #: Percentiles (of the concatenated, weighted channels) that set the black point and,
+    #: with ``stretch``, the Lupton linear-stretch range.
+    low_percentile: float = 5.0
+    high_percentile: float = 99.0
+    #: Multiplies the automatic stretch range ``(high - low)``; > 1 is gentler, < 1 harsher.
+    stretch: float = 1.0
+    #: Lupton asinh softening parameter ``Q``.
+    q: float = 20.0
+    #: Multipliers for the (R, G, B) channels after the common normalisation.
+    rgb_weights: tuple[float, float, float] = (1.0, 1.0, 1.0)
+    #: Gaussian smoothing (pixels) of the channels before the stretch; 0 = off.
+    smooth_sigma: float = 0.0
+    #: Convolve the sharper channels down to the worst channel's FWHM.
+    match_psf: bool = False
+    #: Side (pixels, odd) of the cutouts used to fit stellar FWHMs.
+    fwhm_fit_size: int = 11
+    #: Most stars fitted per channel when measuring its FWHM.
+    fwhm_max_stars: int = 40
+    #: Resolution of the annotated PNG, and of the ``--for-print`` PNG.
+    dpi: int = 180
+    print_dpi: int = 300
+
+
+@dataclass(frozen=True, slots=True)
 class DiagnosticsSettings:
     """How many PNGs a run is allowed to write."""
 
@@ -464,6 +499,7 @@ class Settings:
     forced: ForcedSettings = field(default_factory=ForcedSettings)
     calib: CalibSettings = field(default_factory=CalibSettings)
     coadd: CoaddSettings = field(default_factory=CoaddSettings)
+    colour: ColourSettings = field(default_factory=ColourSettings)
     diagnostics: DiagnosticsSettings = field(default_factory=DiagnosticsSettings)
     db: DatabaseSettings = field(default_factory=DatabaseSettings)
     service: ServiceSettings = field(default_factory=ServiceSettings)
@@ -503,6 +539,7 @@ _SECTIONS: dict[str, type] = {
     "forced": ForcedSettings,
     "calib": CalibSettings,
     "coadd": CoaddSettings,
+    "colour": ColourSettings,
     "diagnostics": DiagnosticsSettings,
     "db": DatabaseSettings,
     "service": ServiceSettings,
@@ -616,6 +653,7 @@ _ANNOTATION_ALIASES: dict[str, Any] = {
     "tuple[Path, ...]": tuple[Path, ...],
     "tuple[int, ...] | None": tuple[int, ...] | None,
     "tuple[float, float]": tuple[float, float],
+    "tuple[float, float, float]": tuple[float, float, float],
     "dict[str, tuple[str, ...]]": dict[str, tuple[str, ...]],
     "dict[str, dict[str, float]]": dict[str, dict[str, float]],
 }
@@ -693,6 +731,7 @@ def _validate(settings: Settings) -> None:
         ("photometry.catalog_format", settings.photometry.catalog_format, CATALOG_FORMATS),
         ("photometry.gaia_catalog", settings.photometry.gaia_catalog, GAIA_CATALOGS),
         ("coadd.scale_by", settings.coadd.scale_by, COADD_SCALINGS),
+        ("coadd.combine", settings.coadd.combine, COADD_COMBINES),
     )
     for where, value, allowed in checks:
         if value not in allowed:
@@ -747,6 +786,34 @@ def _validate(settings: Settings) -> None:
     ):
         if not ok:
             raise ConfigError(where)
+    cs = settings.colour
+    for where, ok in (
+        (
+            "colour percentiles must satisfy 0 <= low_percentile < high_percentile <= 100",
+            0.0 <= cs.low_percentile < cs.high_percentile <= 100.0,
+        ),
+        ("colour.stretch must be > 0", cs.stretch > 0.0),
+        ("colour.q must be > 0", cs.q > 0.0),
+        (
+            "colour.rgb_weights must be three values, all >= 0",
+            len(cs.rgb_weights) == 3 and all(w >= 0.0 for w in cs.rgb_weights),
+        ),
+        ("colour.smooth_sigma must be >= 0", cs.smooth_sigma >= 0.0),
+        (
+            "colour.fwhm_fit_size must be an odd integer >= 5",
+            cs.fwhm_fit_size >= 5 and cs.fwhm_fit_size % 2 == 1,
+        ),
+        ("colour.fwhm_max_stars must be >= 1", cs.fwhm_max_stars >= 1),
+        ("colour.dpi and colour.print_dpi must be >= 1", cs.dpi >= 1 and cs.print_dpi >= 1),
+    ):
+        if not ok:
+            raise ConfigError(where)
+    if settings.coadd.reject_sigma <= 0.0:
+        msg = "coadd.reject_sigma must be > 0"
+        raise ConfigError(msg)
+    if settings.coadd.min_frames < 1:
+        msg = "coadd.min_frames must be >= 1"
+        raise ConfigError(msg)
     if settings.runtime.strict and settings.runtime.assume_profile_defaults:
         msg = "--strict and --assume-profile-defaults are mutually exclusive"
         raise ConfigError(msg)

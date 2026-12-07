@@ -36,7 +36,7 @@ if TYPE_CHECKING:
     from robo43.instruments.profile import InstrumentProfile
     from robo43.io.meta import FrameMeta
 
-__all__ = ["ReducedProduct", "calibration_cards"]
+__all__ = ["ReducedProduct", "calibration_cards", "coadd_cards"]
 
 
 @dataclass(slots=True)
@@ -210,4 +210,24 @@ def calibration_cards(
         for i, record in enumerate(meta.provenance_records(), start=1):
             cards.append((f"KWSRC{i}", record, ""))
 
+    return cards
+
+
+def coadd_cards(
+    *, n_combine: int | None = None, total_exptime: float | None = None
+) -> list[tuple[str, Any, str]]:
+    """``NCOMBINE`` / ``TEXPTIME`` cards for a coadd product (interface contract, Addendum 8).
+
+    Takes plain scalars so this module never imports :mod:`robo43.products.coadd`.  A value
+    that is ``None`` is omitted rather than written as a placeholder, like every other
+    metric: ``TEXPTIME`` must count *every* contributing frame (legacy bug 34 left the seed
+    frame out), so a caller that cannot say so passes ``None``.
+    """
+    cards: list[tuple[str, Any, str]] = []
+    if n_combine is not None:
+        cards.append(("NCOMBINE", int(n_combine), "number of combined frames"))
+    if total_exptime is not None:
+        cards.append(
+            ("TEXPTIME", float(total_exptime), "total exposure time of all combined frames, s")
+        )
     return cards
