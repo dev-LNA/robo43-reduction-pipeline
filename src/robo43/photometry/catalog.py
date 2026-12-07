@@ -337,6 +337,18 @@ def _build_metrics(
         airmass = float(airmass_raw) if airmass_raw is not None else None
     except (TypeError, ValueError):
         airmass = None
+    # A coadd product (robo43.products.coadd) carries TEXPTIME/NCOMBINE instead of EXPTIME;
+    # the CATALOG header records them on the same convention (contract, Appendix B.2).
+    try:
+        texptime_raw = header.get("TEXPTIME")
+        texptime = float(texptime_raw) if texptime_raw is not None else None
+    except (TypeError, ValueError):
+        texptime = None
+    try:
+        ncombine_raw = header.get("NCOMBINE")
+        ncombine = int(ncombine_raw) if ncombine_raw is not None else None
+    except (TypeError, ValueError):
+        ncombine = None
 
     # debl_nth=0 is a sentinel meaning "deblending was skipped" (scikit-image
     # unavailable; see PhotometryResult.deblended) rather than "0 levels were
@@ -373,6 +385,8 @@ def _build_metrics(
         gain=gain_e_per_adu,
         rdnoise=profile.read_noise_e,
         sat_level=profile.saturation_adu,
+        texptime=texptime,
+        ncombine=ncombine,
     )
 
 

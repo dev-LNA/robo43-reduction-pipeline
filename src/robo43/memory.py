@@ -64,6 +64,12 @@ STAGE_BYTES_PER_PIXEL: dict[str, float] = {
     "forced": 72.0,
     "astrometry": 40.0,
     "reduce.science": 48.0,
+    # coadd: one frame at a time -- SCI/ERR/DQ in, float64 reprojected planes + footprint out,
+    # then the source-mask / noise work arrays.  A stack-depth-independent ESTIMATE (the row-block
+    # combine adds calib.max_memory_mb on top); to be calibrated on real 9232x9216 frames.
+    "coadd": 120.0,
+    # colour: three float32 channels plus variance, reprojection and Lupton temporaries.  ESTIMATE.
+    "colour": 80.0,
 }
 
 _libc: ctypes.CDLL | None = None
