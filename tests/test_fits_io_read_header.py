@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import numpy as np
 from astropy.io import fits
+import pytest
 
 from robo43.instruments.profile import resolve_profile
 from robo43.io.fits_io import read_header
@@ -55,6 +56,27 @@ def test_profile_auto_detection_resolves_t80s_from_fpacked_style_file(tmp_path):
     _write_fpacked_style_file(path)
 
     header = read_header(path, profile=None)
+    profile = resolve_profile(header=header)
+
+    assert profile.name == "t80s"
+
+
+@pytest.mark.parametrize(
+    ("telescop", "instrume"),
+    [
+        ("T80", "T80Cam"),
+        ("T80S", "SPLUSINST"),
+        ("T80S", "T80Cam"),
+        ("T80", "SPLUSINST"),
+    ],
+)
+def test_profile_auto_detection_selects_t80s_for_raw_and_converted_headers(telescop, instrume):
+    """Raw (T80/T80Cam) and lnapgdb-converted (T80S/SPLUSINST) T80S headers
+    must both resolve to the 't80s' profile."""
+    header = fits.Header()
+    header["TELESCOP"] = telescop
+    header["INSTRUME"] = instrume
+
     profile = resolve_profile(header=header)
 
     assert profile.name == "t80s"

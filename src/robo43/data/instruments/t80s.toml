@@ -1,6 +1,7 @@
 [instrument]
 name = "t80s"
-matches = { TELESCOP = ["T80"], INSTRUME = ["T80Cam"] }
+# T80/T80Cam: raw headers as written by Chimera; T80S/SPLUSINST: after the lnapgdb header conversion.
+matches = { TELESCOP = ["T80", "T80S"], INSTRUME = ["T80Cam", "SPLUSINST"] }
 # The raw header WCS (CD matrix = 0.500"/pix) and HIERARCH T80S INS PIXSCALE
 # = '0.500' are nominal, as are CCDPXSZX = 9.0 um and HIERARCH T80S TEL FOCU
 # LEN = 1000 mm. The e2v CCD290-99 has 10 um pixels and the published T80S
