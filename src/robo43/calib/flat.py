@@ -24,7 +24,7 @@ import numpy as np
 from robo43.calib.bias import apply_overscan_trim, resolve_common_gain, select_frames
 from robo43.calib.combine import combine_lazy, combine_stack
 from robo43.calib.masks import cold_pixel_mask, write_cold_pixel_mask
-from robo43.calib.master import MasterFrame
+from robo43.calib.master import MasterFrame, input_cards
 from robo43.calib.twilight import (
     TwilightParams,
     combine_twilight,
@@ -413,9 +413,13 @@ def build_master_flats(
             if gain_measurements is not None
             else None
         )
-        gain_e_per_adu = group_measurement.gain_e_per_adu if group_measurement is not None else None
+        gain_e_per_adu = (
+            group_measurement.gain_e_per_adu if group_measurement is not None else None
+        )
         read_noise_e = (
-            group_measurement.read_noise_e if group_measurement is not None else profile.read_noise_e
+            group_measurement.read_noise_e
+            if group_measurement is not None
+            else profile.read_noise_e
         )
         from robo43.calib.gain import no_measurement_cards, per_tile_header_cards
 
@@ -610,7 +614,7 @@ def build_master_flats(
                     def _make_loader(idx: int):
                         def loader(slices):
                             rows, cols = slices
-                            return np.asarray(memmap_arr[idx, rows, cols])
+                            return np.asarray(memmap_arr[idx, rows, cols])  # noqa: B023
 
                         return loader
 
@@ -770,6 +774,10 @@ def build_master_flats(
             + star_qc.header_cards()
             + mask_cards
             + fallback_cards
+            + input_cards(
+                accepted_metas,
+                [m for i, m in enumerate(group_metas) if i not in accepted_indices],
+            )
         )
 
         # Create history line

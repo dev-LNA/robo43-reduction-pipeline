@@ -25,7 +25,7 @@ import numpy as np
 
 from robo43.calib.bias import apply_overscan_trim, resolve_common_gain, select_frames
 from robo43.calib.combine import combine_stack
-from robo43.calib.master import MasterFrame
+from robo43.calib.master import MasterFrame, input_cards
 from robo43.config import Settings
 from robo43.exceptions import CalibrationError
 from robo43.instruments.profile import InstrumentProfile
@@ -231,6 +231,8 @@ def build_master_darks(
                 ("DARKNGT", ",".join(fallback_source_nights), "Source night(s) for borrowed dark")
             )
 
+        header_cards.extend(input_cards(group_metas))
+
         group_master = MasterFrame(
             data=group_data,
             variance=group_variance,
@@ -251,7 +253,8 @@ def build_master_darks(
                 "ADU/s-equivalent, not true e-/s.",
                 readout_mode, gain_setting,
             )
-        current_e_per_s = (group_data * (gain_e_per_adu if gain_e_per_adu is not None else 1.0)) / mean_exp
+        gain_factor = gain_e_per_adu if gain_e_per_adu is not None else 1.0
+        current_e_per_s = (group_data * gain_factor) / mean_exp
         group_currents.append(current_e_per_s)
         group_n_combines.append(n_combine)
         if mean_temp is not None:
@@ -278,6 +281,7 @@ def build_master_darks(
             ("DCTREF", dctref, "Reference temp of dark-current map (C)")
         )
     dc_cards.append(("NGROUPS", len(groups), "Number of exptime/temp groups combined"))
+    dc_cards.extend(input_cards(dark_metas))
 
     dark_current_master = MasterFrame(
         data=composite,
@@ -299,7 +303,7 @@ def select_dark(
     ccd_temp: float | None,
     *,
     settings: Settings,
-    profile: InstrumentProfile,
+    profile: InstrumentProfile,  # noqa: ARG001
     gain: float | None = None,
 ) -> DarkSelection:
     """Choose the best available master dark for a target exptime/temperature.

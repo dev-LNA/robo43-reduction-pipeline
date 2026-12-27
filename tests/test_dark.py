@@ -525,3 +525,19 @@ def test_build_master_darks_calls_apply_overscan_when_overscan_is_given(tmp_path
     assert mock_apply_overscan.called
     # Verify that the number of calls matches the number of dark frames
     assert mock_apply_overscan.call_count == len(metas)
+
+
+def test_build_master_darks_lists_its_inputs(tmp_path):
+    rng = np.random.default_rng(3)
+    shape = (16, 16)
+    metas = _make_group(
+        tmp_path, "dk", n=2, shape=shape, exptime=30.0, ccd_temp=-10.0, level=20.0,
+        sigma=1.0, rng=rng,
+    )
+    masters, current = build_master_darks(
+        metas, settings=_settings(), profile=_profile(), outdir=tmp_path / "calib"
+    )
+    (master,) = masters.values()
+    for path in (master.path, current.path):
+        header = fits.getheader(path)
+        assert [header["IMCMB001"], header["IMCMB002"]] == ["dk_00.fits", "dk_01.fits"]
