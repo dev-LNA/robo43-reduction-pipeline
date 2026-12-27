@@ -9,6 +9,7 @@ one place.
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -18,11 +19,27 @@ from astropy.io import fits
 
 from robo43.exceptions import CalibrationError
 from robo43.io.fits_io import write_fits
+from robo43.io.meta import FrameMeta
 from robo43.products.dq import DQ_DTYPE
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["MasterFrame"]
+__all__ = ["MasterFrame", "input_cards"]
+
+
+def input_cards(
+    accepted: Sequence[FrameMeta], rejected: Sequence[FrameMeta] = ()
+) -> list[tuple[str, Any, str]]:
+    """Header cards naming the raw frames behind a master.
+
+    ``IMCMBnnn`` (IRAF convention) is the basename of each frame combined, ``IMREJnnn`` that of
+    each frame left out.  No comment, so a long file name is never truncated.
+    """
+    return [
+        (f"{prefix}{i:03d}", Path(meta.path).name, "")
+        for prefix, metas in (("IMCMB", accepted), ("IMREJ", rejected))
+        for i, meta in enumerate(metas, start=1)
+    ]
 
 
 @dataclass(slots=True)

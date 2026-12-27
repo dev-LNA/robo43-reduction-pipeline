@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from robo43.calib.combine import combine_lazy, combine_stack
-from robo43.calib.master import MasterFrame
+from robo43.calib.master import MasterFrame, input_cards
 from robo43.config import Settings
 from robo43.exceptions import CalibrationError
 from robo43.instruments.profile import InstrumentProfile
@@ -281,6 +281,7 @@ def build_master_bias(
             )
 
     header_cards = oscan_cards + combine_cards + gain_cards + fallback_cards
+    header_cards += input_cards(bias_metas)
 
     master = MasterFrame(
         data=master_data,

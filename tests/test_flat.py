@@ -944,3 +944,23 @@ def test_no_cold_pixel_file_below_min_flats(tmp_path):
     assert not list(outdir.glob("coldpix_*.fits"))
     cards = {c[0]: c[1] for c in masters["R-Bessell"].header_cards}
     assert cards["COLDPIX"] == "NONE"
+
+
+def test_build_master_flats_lists_accepted_and_rejected_inputs(tmp_path):
+    shape = (32, 32)
+    metas = _make_flat_group(
+        tmp_path, "good", n=2, shape=shape, level=20000.0, sigma=10.0, filter="R",
+        rng=np.random.default_rng(5),
+    )
+    metas += _make_flat_group(
+        tmp_path, "dim", n=1, shape=shape, level=10.0, sigma=1.0, filter="R",
+        rng=np.random.default_rng(6),
+    )
+    masters = build_master_flats(
+        metas, settings=_settings(), profile=_profile(), outdir=tmp_path / "calib"
+    )
+    (master,) = masters.values()
+    header = fits.getheader(master.path)
+    assert [header["IMCMB001"], header["IMCMB002"]] == ["good_00.fits", "good_01.fits"]
+    assert header["IMREJ001"] == "dim_00.fits"
+    assert "IMCMB003" not in header

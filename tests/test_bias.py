@@ -498,3 +498,19 @@ def test_build_master_bias_raises_on_inconsistent_gain_setting(tmp_path):
 
     with pytest.raises(CalibrationError, match="inconsistent"):
         build_master_bias(metas, settings=settings, profile=profile, outdir=tmp_path)
+
+
+def test_build_master_bias_lists_its_inputs(tmp_path):
+    shape = (32, 32)
+    metas = []
+    for i in range(3):
+        path = tmp_path / f"zero_{i}.fits"
+        _write_fits(path, np.full(shape, 100.0))
+        metas.append(_meta(path, shape))
+    master = build_master_bias(
+        metas, settings=_settings(), profile=_profile(), outdir=tmp_path / "calib"
+    )
+    header = fits.getheader(master.path)
+    assert [header[f"IMCMB00{i}"] for i in (1, 2, 3)] == [f"zero_{i}.fits" for i in range(3)]
+    assert "IMCMB004" not in header
+    assert "IMREJ001" not in header
