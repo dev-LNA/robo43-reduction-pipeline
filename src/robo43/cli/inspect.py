@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import logging
 
-from robo43.cli.common import settings_from_args
+from robo43.cli.common import settings_from_args, split_set_args
 from robo43.cli.registry import Subcommand, register
 from robo43.instruments.keywords import CANONICAL_IMAGETYP
 from robo43.instruments.profile import resolve_profile
@@ -45,8 +45,9 @@ def _run(args: argparse.Namespace) -> int:
     overrides = None
     if args.overrides:
         overrides = OverrideSet.from_toml(args.overrides)
-    if args.set:
-        cli_ov = OverrideSet.from_cli(args.set)
+    _settings_set, header_set = split_set_args(args.set)
+    if header_set:
+        cli_ov = OverrideSet.from_cli(header_set)
         overrides = cli_ov if overrides is None else overrides.merge(cli_ov)
 
     # Determine the set of stages to validate

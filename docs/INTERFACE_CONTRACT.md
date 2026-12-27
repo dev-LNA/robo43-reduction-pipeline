@@ -509,6 +509,13 @@ Common flags shared by all subcommands (put them in
 `--set KEY=VALUE` (repeatable), `--assume-profile-defaults`, `--strict`,
 `--permissive`, `--diagnostics {none,summary,full}`, `--np N`, `--dry-run`,
 `--clobber`, `--pdb`.
+
+`--set` takes two kinds of key. `section.key=value`, where `section` is a settings
+section (`astrometry`, `photometry`, `runtime`, ...), overrides that setting at the
+command-line layer (above `ROBO43_*` environment variables and config files); a
+dedicated flag such as `--np` wins over `--set` for the same key, and an unknown
+section or key is an error. `KEY=VALUE` without a dot is a header-field override
+for `read_meta`.
 There is NO `--debug`-swallows-errors flag: errors propagate; `--pdb` wraps
 `main` in `pdb.post_mortem()`.
 

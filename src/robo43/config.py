@@ -34,6 +34,7 @@ if TYPE_CHECKING:
 __all__ = [
     "GAIA_CATALOGS",
     "SCIENCE_SECTIONS",
+    "SETTINGS_SECTIONS",
     "USER_CONFIG_PATH",
     "AstrometrySettings",
     "CalibSettings",
@@ -546,6 +547,9 @@ _SECTIONS: dict[str, type] = {
     "targets": TargetSettings,
     "runtime": RuntimeSettings,
 }
+
+#: Every settings section name, for callers outside this module (e.g. ``--set``).
+SETTINGS_SECTIONS: tuple[str, ...] = tuple(_SECTIONS)
 
 
 def _as_plain(value: Any) -> Any:
