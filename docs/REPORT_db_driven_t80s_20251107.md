@@ -134,8 +134,9 @@ The delete checks ran inside `BEGIN … ROLLBACK`, so nothing changed.
    instead of `PRODCATG` as the discriminator.
 7. **Default schemas** are still `raw`/`reduced`, so lnadb needs `--schema dev` or
    `[db] schema_raw/schema_reduced = "dev"` in a config file.
-8. **Test products** in `/ssdsto1/data/mnt/robo43-db-test` are kept for now, because the test
-   rows in `dev` point to them. Remove the files and the rows together:
+8. **Test products and rows: removed on 2026-12-27** at the user's request. The folder
+   `/ssdsto1/data/mnt/robo43-db-test` was deleted and the rows were removed with the SQL below
+   (the tables remain, empty):
    ```sql
    DELETE FROM dev.processed_table;   -- cascades to processed_photometry
    DELETE FROM dev.calib_master;      -- cascades to calib_master_input
