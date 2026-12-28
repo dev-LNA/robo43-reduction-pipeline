@@ -197,6 +197,7 @@ pool_pre_ping = true
 pool_size = 5
 schema_raw = "raw"
 schema_reduced = "reduced"
+calib_pool_from_db = false
 
 [service]
 settle_seconds = 10.0
