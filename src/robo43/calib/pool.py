@@ -193,6 +193,8 @@ class NightScanner:
         self._cache: dict[Path, tuple[FrameMeta, ...]] = {}
         #: Night directories actually opened (for tests and the log).
         self.scanned: list[Path] = []
+        #: FITS headers read from disk (for tests and the log).
+        self.headers_read: int = 0
 
     def calib_frames(self, night_path: Path) -> tuple[FrameMeta, ...]:
         key = night_path.resolve()
@@ -202,16 +204,30 @@ class NightScanner:
         self.scanned.append(night_path)
         frames: list[FrameMeta] = []
         for path in iter_fits_files([night_path], recursive=False):
-            try:
-                meta = read_meta(path, self._profile, settings=self._settings)
-            except Exception as exc:
-                logger.debug("calib pool scan: failed to read header for %s: %s", path, exc)
-                continue
-            if meta.frame_type in ("bias", "flat") and meta.is_valid:
+            meta = self._read_calib(path)
+            if meta is not None:
                 frames.append(meta)
         result = tuple(sorted(frames, key=lambda m: m.path.name))
         self._cache[key] = result
         return result
+
+    def _read_calib(self, path: Path) -> FrameMeta | None:
+        """The frame's meta when it is a valid bias or flat, else None."""
+        self.headers_read += 1
+        try:
+            meta = read_meta(path, self._profile, settings=self._settings)
+        except Exception as exc:
+            logger.debug("calib pool scan: failed to read header for %s: %s", path, exc)
+            return None
+        if meta.frame_type in ("bias", "flat") and meta.is_valid:
+            return meta
+        return None
+
+    def close(self) -> None:
+        """Release resources; the disk scanner holds none."""
+
+    def summary(self) -> str:
+        return f"{len(self.scanned)} night(s) scanned, {self.headers_read} header(s) read"
 
 
 def _path_key(path: Path) -> str:

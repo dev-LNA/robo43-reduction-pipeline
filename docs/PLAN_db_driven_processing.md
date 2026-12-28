@@ -248,7 +248,7 @@ raw_ids, exptime_min, unprocessed_config_hash, limit) -> list[RawFrame]`
      file path run the same code. Each stage logs to `OUT/logs/<stage>.log`.
   4. Calibration pooling keeps scanning the archive night folders, exactly as for a file run.
      Those folders are the ingested raw frames (`raw_path`), and master inputs are tied back to
-     database ids by file name. A database-backed `NightScanner` is future work.
+     database ids by file name. Calibration pooling uses `robo43.db.scanner.DbNightScanner` (`[db] calib_pool_from_db`, turned on by `db run`): the raw tables say which files are science frames and their headers are skipped; every other file is read as before, so the pools are identical, and a failed lookup falls back to reading every header.
   5. Ingest the masters and frames (§3.5), then set the run to `done` (or `failed` with the
      error) with its counts.
 * `db ingest OUTDIR [--run-id]`: ingest existing products again. This is idempotent.

@@ -429,6 +429,9 @@ class DatabaseSettings:
     pool_size: int = 5
     schema_raw: str = "raw"
     schema_reduced: str = "reduced"
+    #: Calibration pooling asks the raw tables which files are science frames and skips
+    #: their headers (``robo43 db run`` turns this on).
+    calib_pool_from_db: bool = False
 
 
 @dataclass(frozen=True, slots=True)

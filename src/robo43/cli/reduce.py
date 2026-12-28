@@ -33,6 +33,7 @@ from robo43.calib.masks import MaskSet, build_mask, read_cold_pixel_masks
 from robo43.calib.master import MasterFrame
 from robo43.calib.overscan import detect_overscan
 from robo43.calib.pool import (
+    NightScanner,
     WindowPoolResult,
     apply_window_pools,
     enforce_single_bias_mode,
@@ -475,14 +476,34 @@ def _run(args: argparse.Namespace) -> int:
             )
         else:
             pool_night_dir, pool_current_night = pool_night
-            pool_result = apply_window_pools(
-                metas,
-                profile=profile,
-                settings=settings,
-                night_dir=pool_night_dir,
-                current_night=pool_current_night,
-                filters=args.filter,
-            )
+            scanner: NightScanner
+            if settings.db.calib_pool_from_db:
+                try:
+                    from robo43.db.scanner import make_night_scanner
+                except ImportError as exc:
+                    logger.warning(
+                        "calibration pool: database support unavailable (%s); "
+                        "scanning night directories from disk",
+                        exc,
+                    )
+                    scanner = NightScanner(profile, settings)
+                else:
+                    scanner = make_night_scanner(profile, settings)
+            else:
+                scanner = NightScanner(profile, settings)
+            try:
+                pool_result = apply_window_pools(
+                    metas,
+                    profile=profile,
+                    settings=settings,
+                    night_dir=pool_night_dir,
+                    current_night=pool_current_night,
+                    filters=args.filter,
+                    scanner=scanner,
+                )
+            finally:
+                scanner.close()
+            logger.info("calibration pool scan: %s", scanner.summary())
             metas = pool_result.metas
             for pooled_flats in pool_result.flats.values():
                 if pooled_flats.reuse is not None:

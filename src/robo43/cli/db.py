@@ -145,13 +145,18 @@ def _profile_name(instrument: str | None, frames: Sequence[RawFrame]) -> str:
     return profile.name
 
 
-def _stage_flags(args: argparse.Namespace, instrument: str) -> list[str]:
+def _stage_flags(args: argparse.Namespace, instrument: str, settings: Settings) -> list[str]:
     """The common flags handed on to every stage."""
     flags: list[str] = []
     for name in ("config", "overrides", "loglevel", "diagnostics", "np"):
         value = getattr(args, name, None)
         if value is not None:
             flags += [f"--{name}", str(value)]
+    # The stages read the same raw tables as this run, and pool calibrations from them;
+    # the user's own --set items come after and win.
+    flags += ["--set", f"db.schema_raw={settings.db.schema_raw}",
+              "--set", f"db.schema_reduced={settings.db.schema_reduced}",
+              "--set", "db.calib_pool_from_db=true"]
     for item in args.set or []:
         flags += ["--set", item]
     for name in ("verbose", "strict", "permissive", "assume_profile_defaults", "clobber"):
@@ -208,7 +213,7 @@ def _process(args: argparse.Namespace, settings: Settings) -> int:
         if not frames:
             return 0
         instrument = _profile_name(args.instrument, frames)
-        common = _stage_flags(args, instrument)
+        common = _stage_flags(args, instrument, settings)
         if args.dry_run:
             for night, stage, command in plan_commands(
                 frames, args.outroot, stages, common=common, rms_max=args.rms_max
