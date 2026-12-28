@@ -33,6 +33,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "GAIA_CATALOGS",
+    "HASH_OMIT_IF_DEFAULT",
     "SCIENCE_SECTIONS",
     "SETTINGS_SECTIONS",
     "USER_CONFIG_PATH",
@@ -45,6 +46,7 @@ __all__ = [
     "ForcedSettings",
     "PathSettings",
     "PhotometrySettings",
+    "PolarimetrySettings",
     "RuntimeSettings",
     "ServiceSettings",
     "Settings",
@@ -60,9 +62,13 @@ CATALOG_FORMATS = ("mef", "ldac", "both")
 COADD_SCALINGS = ("exptime", "starflux", "none")
 COADD_COMBINES = ("weighted_mean", "median")
 GAIA_CATALOGS = ("vizier", "esa")
+RETARDERS = ("half", "quarter")
+BEAMS = ("upper", "lower")
 
 #: The sections whose values can change the numbers in a product.  These, and
-#: only these, feed :meth:`Settings.config_hash`.
+#: only these, feed :meth:`Settings.config_hash`.  ``polarimetry`` is left out on
+#: purpose: it must not change ``PIPECFG`` of reduced frames; its products carry
+#: :meth:`Settings.polarimetry_config_hash` (``POLCFG``) instead.
 SCIENCE_SECTIONS: tuple[str, ...] = (
     "astrometry",
     "calib",
@@ -70,6 +76,13 @@ SCIENCE_SECTIONS: tuple[str, ...] = (
     "photometry",
     "targets",
 )
+
+#: Science keys added after products already existed, with the value they had implicitly before
+#: the key existed. ``Settings.config_hash`` leaves such a key out while it still has that value, so
+#: introducing it does not change ``PIPECFG`` of existing products; any other value is hashed.
+HASH_OMIT_IF_DEFAULT: dict[tuple[str, str], Any] = {
+    ("calib", "gain_from_header"): True,
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -186,6 +199,48 @@ class PhotometrySettings:
     gaia_zp_surface_order: int = 1
     catalog_format: str = "mef"
     write_catalog: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class PolarimetrySettings:
+    """Dual-beam polarimetry (``robo43 polarimetry``).
+
+    Every length ending in ``_px`` is in unbinned detector pixels and is divided
+    by the binning of the frames, except ``beam_tol_px`` (a centroid tolerance,
+    in pixels of the frame).
+    """
+
+    #: Fewest distinct waveplate positions of a sequence.
+    min_positions: int = 4
+    #: A Cam1 sequence ends when the gap between frames exceeds this plus the exposure.
+    max_gap_s: float = 600.0
+    #: Range of separations searched for the beam offset.
+    beam_min_sep_px: float = 20.0
+    beam_max_sep_px: float = 150.0
+    beam_tol_px: float = 2.0
+    #: Accepted flux ratio upper/lower beam.
+    beam_flux_ratio: tuple[float, float] = (0.5, 2.0)
+    #: Aperture radii; the one with the smallest sigma_P is chosen per star. Cam1
+    #: unbinned images have FWHM 6-8 px.
+    aperture_radii_px: tuple[float, ...] = (
+        3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 10.0, 12.0, 14.0, 16.0,
+    )
+    sky_annulus_px: tuple[float, float] = (20.0, 30.0)
+    #: Cam1 headers do not record the waveplate.
+    retarder_cam1: str = "half"
+    #: Which beam is treated as extraordinary (unknown for Cam1; flips Q and U).
+    e_beam: str = "upper"
+    #: theta = theta0 + theta_sign * atan2(U, Q) / 2.
+    theta0_deg: float = 0.0
+    theta_sign: int = 1
+    #: Instrumental polarisation (fractions), subtracted from Q and U.
+    q_inst: float = 0.0
+    u_inst: float = 0.0
+    detect_threshold_sigma: float = 5.0
+    #: Fewest beam pairs, also the support needed by the sparse-field offset.
+    min_pairs_sparse: int = 1
+    #: The target pair maximises flux * exp(-(r / target_radius_px)^2), r from the centre.
+    target_radius_px: float = 150.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -306,6 +361,10 @@ class CalibSettings:
     # measurement, frames in that group are reduced in ADU rather than
     # guessing a conversion factor.
     gain_measure: bool = True
+    # For a profile that names physical gain/read-noise header cards
+    # (InstrumentProfile.gain_keyword / read_noise_keyword, e.g. Cam1): use
+    # them instead of the photon-transfer measurement. Set false to measure.
+    gain_from_header: bool = True
     # Central fraction of the (already overscan-trimmed) frame sampled for
     # the photon-transfer measurement, avoiding edge vignetting.
     gain_region_frac: float = 0.25
@@ -501,6 +560,7 @@ class Settings:
     astrometry: AstrometrySettings = field(default_factory=AstrometrySettings)
     photometry: PhotometrySettings = field(default_factory=PhotometrySettings)
     forced: ForcedSettings = field(default_factory=ForcedSettings)
+    polarimetry: PolarimetrySettings = field(default_factory=PolarimetrySettings)
     calib: CalibSettings = field(default_factory=CalibSettings)
     coadd: CoaddSettings = field(default_factory=CoaddSettings)
     colour: ColourSettings = field(default_factory=ColourSettings)
@@ -521,11 +581,24 @@ class Settings:
         worker processes ran, where the log went, which database URL was used,
         how many diagnostic PNGs were written -- are excluded, so two runs that
         produce identical pixels share a ``PIPECFG`` and the phase-8
-        idempotency key does the right thing.
+        idempotency key does the right thing.  Keys in :data:`HASH_OMIT_IF_DEFAULT`
+        are left out while they keep their default value.
         """
         payload = self.to_dict()
+        hashed = {
+            name: dict(payload[name]) if isinstance(payload[name], dict) else payload[name]
+            for name in SCIENCE_SECTIONS
+        }
+        for (section, key), default in HASH_OMIT_IF_DEFAULT.items():
+            if isinstance(hashed.get(section), dict) and hashed[section].get(key) == default:
+                del hashed[section][key]
+        blob = json.dumps(hashed, sort_keys=True, default=str)
+        return hashlib.sha256(blob.encode()).hexdigest()[:16]
+
+    def polarimetry_config_hash(self) -> str:
+        """Short digest of ``[polarimetry]`` plus :meth:`config_hash` (card ``POLCFG``)."""
         blob = json.dumps(
-            {name: payload[name] for name in SCIENCE_SECTIONS},
+            {"PIPECFG": self.config_hash(), "polarimetry": self.to_dict()["polarimetry"]},
             sort_keys=True,
             default=str,
         )
@@ -541,6 +614,7 @@ _SECTIONS: dict[str, type] = {
     "astrometry": AstrometrySettings,
     "photometry": PhotometrySettings,
     "forced": ForcedSettings,
+    "polarimetry": PolarimetrySettings,
     "calib": CalibSettings,
     "coadd": CoaddSettings,
     "colour": ColourSettings,
@@ -739,6 +813,9 @@ def _validate(settings: Settings) -> None:
         ("photometry.gaia_catalog", settings.photometry.gaia_catalog, GAIA_CATALOGS),
         ("coadd.scale_by", settings.coadd.scale_by, COADD_SCALINGS),
         ("coadd.combine", settings.coadd.combine, COADD_COMBINES),
+        ("polarimetry.retarder_cam1", settings.polarimetry.retarder_cam1, RETARDERS),
+        ("polarimetry.e_beam", settings.polarimetry.e_beam, BEAMS),
+        ("polarimetry.theta_sign", settings.polarimetry.theta_sign, (-1, 1)),
     )
     for where, value, allowed in checks:
         if value not in allowed:
@@ -775,6 +852,30 @@ def _validate(settings: Settings) -> None:
             f"(got {settings.photometry.gaia_zp_surface_order!r})"
         )
         raise ConfigError(msg)
+    pol = settings.polarimetry
+    radii = pol.aperture_radii_px
+    for where, ok in (
+        ("polarimetry.min_positions must be >= 3", pol.min_positions >= 3),
+        ("polarimetry.min_pairs_sparse must be >= 1", pol.min_pairs_sparse >= 1),
+        (
+            "polarimetry needs 0 < beam_min_sep_px < beam_max_sep_px",
+            0 < pol.beam_min_sep_px < pol.beam_max_sep_px,
+        ),
+        ("polarimetry.beam_tol_px must be > 0", pol.beam_tol_px > 0),
+        (
+            "polarimetry.beam_flux_ratio must be 0 < low < high",
+            0 < pol.beam_flux_ratio[0] < pol.beam_flux_ratio[1],
+        ),
+        ("polarimetry.aperture_radii_px must be positive", bool(radii) and min(radii) > 0),
+        (
+            "polarimetry.sky_annulus_px must be 0 < inner < outer",
+            0 < pol.sky_annulus_px[0] < pol.sky_annulus_px[1],
+        ),
+        ("polarimetry.detect_threshold_sigma must be > 0", pol.detect_threshold_sigma > 0),
+        ("polarimetry.target_radius_px must be > 0", pol.target_radius_px > 0),
+    ):
+        if not ok:
+            raise ConfigError(where)
     fs = settings.forced
     for where, ok in (
         ("forced.n_centroid_frames must be >= 1", fs.n_centroid_frames >= 1),

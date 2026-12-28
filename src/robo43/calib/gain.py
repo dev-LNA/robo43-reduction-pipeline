@@ -101,7 +101,7 @@ from astropy.stats import mad_std
 
 from robo43.calib.bias import apply_overscan_trim, select_frames
 from robo43.config import Settings
-from robo43.io.fits_io import read_image
+from robo43.io.fits_io import read_header, read_image
 
 if TYPE_CHECKING:
     from robo43.calib.overscan import OverscanGeometry
@@ -116,6 +116,7 @@ __all__ = [
     "GainMeasurementSet",
     "TileGainPattern",
     "apply_tile_gain_pattern",
+    "header_gain_measurements",
     "measure_gain",
     "no_measurement_cards",
     "per_tile_header_cards",
@@ -185,12 +186,27 @@ class GainMeasurement:
         whichever ``GainMeasurement`` this is called on; per-amplifier
         cards come from :func:`per_tile_header_cards` instead.
         """
+        from_header = self.source == "header"
         cards: list[tuple[str, Any, str]] = [
-            ("GAINVAL", self.gain_e_per_adu, "measured gain (e-/ADU)"),
-            ("GAINSRC", self.source, "origin of GAINVAL: measured/none"),
+            (
+                "GAINVAL",
+                self.gain_e_per_adu,
+                "gain from the raw header (e-/ADU)" if from_header else "measured gain (e-/ADU)",
+            ),
+            (
+                "GAINSRC",
+                self.source,
+                "origin of GAINVAL" if from_header else "origin of GAINVAL: measured/none",
+            ),
             ("GAINSET", self.gain_setting, "camera GAIN header setting index"),
             ("READOUTM", self.readout_mode, "camera readout mode"),
-            ("GAINRN", self.read_noise_e, "measured read noise, e- (bias pairs)"),
+            (
+                "GAINRN",
+                self.read_noise_e,
+                "read noise from the raw header, e-"
+                if from_header
+                else "measured read noise, e- (bias pairs)",
+            ),
             ("GAINNPR", self.n_pairs, "flat pairs used for gain measurement"),
             ("GAINSCT", self.scatter_frac, "relative scatter across gain pairs"),
             ("GAINNTL", self.n_tiles, "number of amplifier tiles measured"),
@@ -937,3 +953,65 @@ def measure_gain(
         )
 
     return apply_tile_gain_pattern(GainMeasurementSet(measurements, tile_measurements), profile)
+
+
+def _positive_card(header: Any, keyword: str) -> float | None:
+    try:
+        value = float(header[keyword])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) and value > 0 else None
+
+
+def header_gain_measurements(
+    metas: Sequence[FrameMeta], profile: InstrumentProfile
+) -> GainMeasurementSet:
+    """Gain and read noise of every group, read from the raw header cards
+    ``profile.gain_keyword`` / ``profile.read_noise_keyword``.
+
+    For a camera whose header holds physical values per amplifier: nothing is
+    measured. One header is read per ``(readout_mode, gain_setting, binning)``
+    group (the profile's readout mode and gain setting must tell the
+    amplifiers apart); the next frame of the group is tried when a card is
+    missing or not positive. A group without both values is absent, so its
+    frames are reduced in ADU. ``source`` is ``"header"``. Never raises.
+    """
+    if not (profile.gain_keyword and profile.read_noise_keyword):
+        return GainMeasurementSet({})
+    measurements: dict[GainKey, GainMeasurement] = {}
+    for meta in metas:
+        key = _group_key(meta)
+        if key is None or key in measurements:
+            continue
+        try:
+            header = read_header(meta.path, profile)
+        except Exception as exc:
+            logger.warning("cannot read gain cards of %s: %s", meta.path, exc)
+            continue
+        gain = _positive_card(header, profile.gain_keyword)
+        read_noise = _positive_card(header, profile.read_noise_keyword)
+        if gain is None or read_noise is None:
+            continue
+        readout_mode, gain_setting, binning = key
+        measurements[key] = GainMeasurement(
+            readout_mode=readout_mode,
+            gain_setting=gain_setting,
+            binning=binning,
+            gain_e_per_adu=gain,
+            read_noise_e=read_noise,
+            n_pairs=0,
+            scatter_frac=0.0,
+            source="header",
+        )
+        logger.info(
+            "gain for readout=%s setting=%g binning=%d from the header: "
+            "K=%.3f e-/ADU, RN=%.2f e-",
+            readout_mode, gain_setting, binning, gain, read_noise,
+        )
+    missing = {k for k in map(_group_key, metas) if k is not None} - set(measurements)
+    for key in sorted(missing):
+        logger.warning(
+            "no usable %s/%s cards for gain group %s; its frames are reduced in ADU",
+            profile.gain_keyword, profile.read_noise_keyword, key,
+        )
+    return GainMeasurementSet(measurements)

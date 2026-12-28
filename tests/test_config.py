@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import hashlib
+import json
+
 import pytest
 
 from robo43.config import (
@@ -134,6 +137,17 @@ def test_science_sections_constant_used_for_hash():
     assert set(SCIENCE_SECTIONS) == {"astrometry", "calib", "coadd", "photometry", "targets"}
 
 
+def test_polarimetry_change_leaves_config_hash_and_changes_polarimetry_hash():
+    baseline = load_settings(use_user_config=False, env={})
+    variant = load_settings(use_user_config=False, env={}, cli={"polarimetry.theta0_deg": 12.5})
+    assert variant.config_hash() == baseline.config_hash()
+    assert variant.polarimetry_config_hash() != baseline.polarimetry_config_hash()
+    assert len(baseline.polarimetry_config_hash()) == 16
+
+    science = load_settings(use_user_config=False, env={}, cli={"calib.combine_method": "median"})
+    assert science.polarimetry_config_hash() != baseline.polarimetry_config_hash()
+
+
 def test_strict_and_assume_profile_defaults_rejected():
     with pytest.raises(ConfigError):
         load_settings(
@@ -141,3 +155,19 @@ def test_strict_and_assume_profile_defaults_rejected():
             env={},
             cli={"runtime.strict": True, "runtime.assume_profile_defaults": True},
         )
+
+
+def test_gain_from_header_default_not_hashed():
+    settings = load_settings(use_user_config=False, env={})
+    payload = settings.to_dict()
+    expected = {name: payload[name] for name in SCIENCE_SECTIONS}
+    del expected["calib"]["gain_from_header"]
+    blob = json.dumps(expected, sort_keys=True, default=str)
+    pre_existing = hashlib.sha256(blob.encode()).hexdigest()[:16]
+    assert settings.config_hash() == pre_existing
+
+
+def test_gain_from_header_false_changes_hash():
+    baseline = load_settings(use_user_config=False, env={})
+    variant = load_settings(use_user_config=False, env={}, cli={"calib.gain_from_header": False})
+    assert variant.config_hash() != baseline.config_hash()

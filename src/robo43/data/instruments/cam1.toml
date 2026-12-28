@@ -1,0 +1,61 @@
+[instrument]
+# OPD 0.6 m Boller & Chivens (BC060) with Cam1: Andor iXon (serial 4335,
+# 1024x1024) or iKon (serial 13740, 2048x2048), used with the IAGPOL
+# polarimeter among others.
+name = "cam1"
+matches = { TELESCOP = ["BC060"], INSTRUME = ["Cam1"] }
+# The PLATESCL card (0.34 / 0.68 / 0.36) is not trustworthy and is not used:
+# the plate scale comes from the astrometric solution.
+pixel_scale_arcsec = "derive"
+trust_header_wcs = false
+# GAIN (e-/ADU) and RDNOISE (e-) are written by the camera software per
+# amplifier (output amplifier, pre-amplifier, readout rate) and are physical
+# values, so the gain is not measured by photon transfer. To measure it
+# instead: --set calib.gain_from_header=false.
+gain_keyword = "GAIN"
+read_noise_keyword = "RDNOISE"
+# READMODE is always 'Image'. The readout mode is the amplifier, e.g.
+# "Conventional/5.1x/5.7", so calibrations of different amplifiers never mix.
+readout_mode_keywords = ["OUTPTAMP", "PREAMP", "RDNOISE"]
+saturation_adu = 65535
+binning_keyword = "HBIN"
+
+# No prescan/overscan strips (PRECAN = 0, full-frame IMGRECT), single HDU.
+[instrument.layout]
+science_hdu = 0
+n_amplifiers = 1
+detect_overscan = false
+
+[instrument.filters]
+# F0-F4 are filter-wheel positions whose passbands are not yet confirmed; they
+# are kept by name, as are the other spellings seen on some nights.
+valid = ["F0", "F1", "F2", "F3", "F4", "B", "V", "R", "I", "U", "clear", "1"]
+
+[instrument.keywords]
+gain_setting = ["GAIN"]
+binning = ["HBIN", "VBIN"]
+ccd_temp = ["CCDTEMP"]
+
+[instrument.site]
+# Observatorio do Pico dos Dias.
+lat_deg = -22.534444
+lon_deg = -45.5825
+elevation_m = 1864
+
+[instrument.astrometry]
+index_scales = "derive"
+search_radius_deg = 0.5
+
+[instrument.calib]
+# A Cam1 night mixes amplifiers (and binnings and subframes): one set of
+# masters per camera configuration.
+split_by_config = true
+# Bias: the night plus every night within +/-10 days, until 20 frames.
+bias_pool = true
+bias_pool_window_nights = 10
+bias_pool_target_frames = 20
+# Flats, per filter: every night within +/-30 days, until 20 frames. No
+# flat_master_roots: a short pool is built as it is.
+flat_pool = true
+flat_pool_window_nights = 30
+flat_pool_target_frames = 20

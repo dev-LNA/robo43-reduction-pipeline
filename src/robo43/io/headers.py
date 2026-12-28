@@ -451,6 +451,16 @@ def read_meta(
                         profile.name,
                     )
 
+    # readout_mode composed from the profile's readout_mode_keywords cards; a
+    # --set / overrides value still wins.
+    if profile.readout_mode_keywords and "readout_mode" not in field_overrides:
+        parts = [str(header.get(k, "")).strip() for k in profile.readout_mode_keywords]
+        if any(parts):
+            values["readout_mode"] = "/".join(p or "?" for p in parts)
+            origins["readout_mode"] = FieldOrigin(
+                Source.DERIVED, "/".join(profile.readout_mode_keywords)
+            )
+
     # mjd -> float (may be overwritten below by header value's own presence)
     if values.get("mjd") is not None:
         try:
