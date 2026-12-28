@@ -33,6 +33,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "GAIA_CATALOGS",
+    "HASH_OMIT_IF_DEFAULT",
     "SCIENCE_SECTIONS",
     "SETTINGS_SECTIONS",
     "USER_CONFIG_PATH",
@@ -75,6 +76,13 @@ SCIENCE_SECTIONS: tuple[str, ...] = (
     "photometry",
     "targets",
 )
+
+#: Science keys added after products already existed, with the value they had implicitly before
+#: the key existed. ``Settings.config_hash`` leaves such a key out while it still has that value, so
+#: introducing it does not change ``PIPECFG`` of existing products; any other value is hashed.
+HASH_OMIT_IF_DEFAULT: dict[tuple[str, str], Any] = {
+    ("calib", "gain_from_header"): True,
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -573,14 +581,18 @@ class Settings:
         worker processes ran, where the log went, which database URL was used,
         how many diagnostic PNGs were written -- are excluded, so two runs that
         produce identical pixels share a ``PIPECFG`` and the phase-8
-        idempotency key does the right thing.
+        idempotency key does the right thing.  Keys in :data:`HASH_OMIT_IF_DEFAULT`
+        are left out while they keep their default value.
         """
         payload = self.to_dict()
-        blob = json.dumps(
-            {name: payload[name] for name in SCIENCE_SECTIONS},
-            sort_keys=True,
-            default=str,
-        )
+        hashed = {
+            name: dict(payload[name]) if isinstance(payload[name], dict) else payload[name]
+            for name in SCIENCE_SECTIONS
+        }
+        for (section, key), default in HASH_OMIT_IF_DEFAULT.items():
+            if isinstance(hashed.get(section), dict) and hashed[section].get(key) == default:
+                del hashed[section][key]
+        blob = json.dumps(hashed, sort_keys=True, default=str)
         return hashlib.sha256(blob.encode()).hexdigest()[:16]
 
     def polarimetry_config_hash(self) -> str:
