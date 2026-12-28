@@ -32,8 +32,24 @@ night being reduced:
   ``flat_master_roots`` a short flat pool is built as-is and an empty one falls
   back to the older single-night raw-frame search, as before.
 
-Only headers are read here, never pixel data, and nights farther away than
-the one that reaches the target are never opened.
+Nights farther away than the one that reaches the target are never opened.
+Only headers are read, with one exception: the flat level check
+(``[instrument.calib] flat_pool_level_check``, default true; needs a profile
+saturation level).  Night directories often hold saturated or bias-level
+"flats" which the master builder rejects (:mod:`robo43.calib.flat`); they must
+not count towards the target, or the pool stops before reaching good nights.
+For each candidate flat (matching filter and configuration, in an opened night)
+the median of every 8th pixel of the central half of the RAW frame is compared
+with the builder's bounds, ``flat_min/max_level_frac * saturation_adu``:
+
+* bias level known (median of up to three matching raw bias frames): the frame
+  is usable when ``level - bias`` lies within the bounds;
+* bias level unknown: only frames that are certainly unusable are excluded, a
+  raw level below the lower bound or at/above the saturation level.
+
+Unusable frames found by the scan are left out of the pool.  Unusable frames
+the caller passed explicitly stay in it, but do not count towards the target.
+A frame whose pixels cannot be read counts as usable.
 """
 
 from __future__ import annotations
@@ -42,11 +58,13 @@ import logging
 import math
 import shutil
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 from typing import TYPE_CHECKING
+
+import numpy as np
 
 from robo43.calib.fallback import (
     CameraConfig,
@@ -58,7 +76,7 @@ from robo43.calib.fallback import (
 )
 from robo43.calib.gain import tile_gain_pattern_for
 from robo43.exceptions import ConfigError
-from robo43.io.fits_io import iter_fits_files
+from robo43.io.fits_io import iter_fits_files, open_fits, science_hdus
 from robo43.io.headers import read_meta
 
 if TYPE_CHECKING:
@@ -88,6 +106,11 @@ __all__ = [
 #: Sort key used for frames whose night cannot be determined (explicit frames
 #: living outside any ``YYYYMMDD`` directory): they go last.
 _UNKNOWN_DISTANCE = 10**9
+
+#: Flat level check: pixel step of the central subsample, and the most bias
+#: frames read to estimate the bias level.
+_LEVEL_STEP = 8
+_LEVEL_BIAS_FRAMES = 3
 
 
 #: Header keywords that may carry the number of frames a master flat was
@@ -137,6 +160,9 @@ class PoolSelection:
     #: Flats only: the existing master chosen instead of building one from
     #: ``metas`` (which are then kept for the gain measurement only).
     reuse: MasterFlatChoice | None = None
+    #: Flats only: explicit frames in ``metas`` that failed the level check and
+    #: therefore do not count towards the target.
+    n_unusable: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -179,6 +205,22 @@ def window_night_dirs(
     return [(current_night, night_dir), *found]
 
 
+def _central_median(path: Path, profile: InstrumentProfile) -> float | None:
+    """Median of every ``_LEVEL_STEP``-th pixel of the central half of the raw
+    science image (first plane of a cube), or ``None`` when it is not finite."""
+    with open_fits(path) as hdul:
+        hdu = science_hdus(hdul, profile)[0]
+        ny, nx = hdu.shape[-2:]
+        window: tuple[slice | int, ...] = (
+            slice(ny // 4, ny - ny // 4, _LEVEL_STEP),
+            slice(nx // 4, nx - nx // 4, _LEVEL_STEP),
+        )
+        if len(hdu.shape) == 3:
+            window = (0, *window)
+        level = float(np.median(np.asarray(hdu.section[window], dtype=np.float64)))
+    return level if math.isfinite(level) else None
+
+
 class NightScanner:
     """Reads the bias and flat headers of night directories, once per night.
 
@@ -191,6 +233,7 @@ class NightScanner:
         self._profile = profile
         self._settings = settings
         self._cache: dict[Path, tuple[FrameMeta, ...]] = {}
+        self._levels: dict[str, float | None] = {}
         #: Night directories actually opened (for tests and the log).
         self.scanned: list[Path] = []
         #: FITS headers read from disk (for tests and the log).
@@ -210,6 +253,17 @@ class NightScanner:
         result = tuple(sorted(frames, key=lambda m: m.path.name))
         self._cache[key] = result
         return result
+
+    def raw_level(self, path: Path) -> float | None:
+        """Cached central median of a raw frame's pixels; ``None`` if unreadable."""
+        key = _path_key(path)
+        if key not in self._levels:
+            try:
+                self._levels[key] = _central_median(path, self._profile)
+            except Exception as exc:
+                logger.debug("calib pool scan: failed to read pixels of %s: %s", path, exc)
+                self._levels[key] = None
+        return self._levels[key]
 
     def _read_calib(self, path: Path) -> FrameMeta | None:
         """The frame's meta when it is a valid bias or flat, else None."""
@@ -282,6 +336,7 @@ def _finish(
     n_explicit_only: int,
     night_name: str,
     reuse: MasterFlatChoice | None = None,
+    n_unusable: int = 0,
 ) -> PoolSelection:
     ordered = sorted(pooled, key=lambda m: _order_key(m, current_night))
     counts: list[tuple[str, int]] = []
@@ -293,6 +348,7 @@ def _finish(
             counts.append((label, 1))
     current_label = current_night.strftime("%Y%m%d")
     what = kind if filter_name is None else f"{kind} (filter {filter_name})"
+    n_counted = len(ordered) - n_unusable
     selection = PoolSelection(
         kind=kind,
         filter_name=filter_name,
@@ -302,17 +358,18 @@ def _finish(
         window_nights=window_nights,
         target_frames=target_frames,
         borrowed=any(label != current_label for label, _ in counts),
-        short=len(ordered) < target_frames,
+        short=n_counted < target_frames,
         beyond_window=beyond_window,
         n_explicit_only=n_explicit_only,
         reuse=reuse,
+        n_unusable=n_unusable,
     )
     if reuse is not None:
         logger.info(
             "%s pool for night %s has only %d frame(s) (target %d) within +/-%d "
             "day(s); reusing the existing master %s (night %s, %+d day(s), %s "
             "frame(s)) instead of building one",
-            what, night_name, len(ordered), target_frames, window_nights,
+            what, night_name, n_counted, target_frames, window_nights,
             reuse.path, reuse.night.strftime("%Y%m%d"), reuse.distance_days,
             reuse.n_frames if reuse.n_frames is not None else "unknown",
         )
@@ -323,7 +380,7 @@ def _finish(
         logger.warning(
             "%s pool for night %s has only %d frame(s) (target %d) within +/-%d "
             "day(s)%s; building the master from what is available (night(s) %s)",
-            what, night_name, len(ordered), target_frames, window_nights,
+            what, night_name, n_counted, target_frames, window_nights,
             " (frames found beyond the window)" if beyond_window else "",
             _describe(selection.night_counts),
         )
@@ -348,10 +405,13 @@ def _pool_window(
     target_frames: int,
     explicit_metas: Sequence[FrameMeta],
     scanner: NightScanner,
-) -> tuple[list[FrameMeta], int]:
+    usable: Callable[[FrameMeta], bool] | None = None,
+) -> tuple[list[FrameMeta], int, int]:
     """Whole-night, nearest-first pooling inside the window.
 
-    Returns ``(frames, n_explicit_only)``; ``frames`` is unordered.
+    Returns ``(frames, n_explicit_only, n_unusable)``; ``frames`` is unordered.
+    Scanned frames failing ``usable`` are left out; explicit ones are kept but
+    counted in ``n_unusable`` and not towards ``target_frames``.
     """
     pooled: list[FrameMeta] = []
     seen: set[str] = set()
@@ -361,13 +421,14 @@ def _pool_window(
             seen.add(key)
             pooled.append(meta)
     explicit_keys = set(seen)
+    n_unusable = 0 if usable is None else sum(1 for m in pooled if not usable(m))
 
     scanned_keys: set[str] = set()
     window = window_night_dirs(night_dir, current_night, window_nights)
     for index, (_night, path) in enumerate(window):
         # The own night (index 0) is always scanned; every other night only
         # while the pool is still short of the target.
-        if index > 0 and len(pooled) >= target_frames:
+        if index > 0 and len(pooled) - n_unusable >= target_frames:
             break
         for meta in scanner.calib_frames(path):
             if not _matches(meta, frame_type, target_config, filter_name):
@@ -377,8 +438,9 @@ def _pool_window(
             if key in seen:
                 continue
             seen.add(key)
-            pooled.append(meta)
-    return pooled, len(explicit_keys - scanned_keys)
+            if usable is None or usable(meta):
+                pooled.append(meta)
+    return pooled, len(explicit_keys - scanned_keys), n_unusable
 
 
 def pool_bias_frames(
@@ -394,7 +456,7 @@ def pool_bias_frames(
     settings: Settings,
 ) -> PoolSelection:
     """Pool bias frames within ``+/- window_nights`` days of ``current_night``."""
-    pooled, n_explicit_only = _pool_window(
+    pooled, n_explicit_only, _ = _pool_window(
         night_dir, current_night,
         frame_type="bias", target_config=target_config, filter_name=None,
         window_nights=window_nights, target_frames=target_frames,
@@ -617,6 +679,7 @@ def pool_flat_frames_window(
     fallback_max_nights: int,
     master_roots: Sequence[str | Path] = (),
     gain_pattern: str | None = None,
+    usable: Callable[[FrameMeta], bool] | None = None,
 ) -> PoolSelection:
     """Pool one filter's flats within ``+/- window_nights`` days of
     ``current_night``.
@@ -636,17 +699,21 @@ def pool_flat_frames_window(
     ``GAINPAT`` label of the profile's tile gain pattern for the frames' readout
     mode, ``None`` when it has none) restricts the reusable masters to those
     built with that pattern.
+
+    ``usable`` is the flat level check (see the module docstring); ``None``
+    counts every matching frame.
     """
-    pooled, n_explicit_only = _pool_window(
+    pooled, n_explicit_only, n_unusable = _pool_window(
         night_dir, current_night,
         frame_type="flat", target_config=target_config, filter_name=filter_name,
         window_nights=window_nights, target_frames=target_frames,
-        explicit_metas=explicit_metas, scanner=scanner,
+        explicit_metas=explicit_metas, scanner=scanner, usable=usable,
     )
+    n_usable = len(pooled) - n_unusable
     beyond = False
     reuse: MasterFlatChoice | None = None
     if master_roots:
-        if len(pooled) < target_frames:
+        if n_usable < target_frames:
             reuse, n_disqualified = find_nearest_master_flat(
                 master_roots, current_night,
                 filter_name=filter_name,
@@ -660,14 +727,14 @@ def pool_flat_frames_window(
                     "%d %s flat frame(s) within +/-%d day(s) of night %s (target %d) "
                     "and no existing master flat of that filter with >= %d frames "
                     "(%d older master(s) too short)%s under %s%s",
-                    len(pooled), filter_name, window_nights, night_dir.name,
+                    n_usable, filter_name, window_nights, night_dir.name,
                     target_frames, target_frames, n_disqualified,
                     f" built with tile gain pattern {gain_pattern}" if gain_pattern else "",
                     ", ".join(str(r) for r in master_roots),
                     "; building from the short pool" if pooled
                     else "; continuing without a master flat for that filter",
                 )
-    elif not pooled:
+    elif not n_usable:
         logger.warning(
             "no %s flat within +/-%d day(s) of night %s; falling back to the "
             "nearest earlier night within %d day(s)",
@@ -679,9 +746,12 @@ def pool_flat_frames_window(
             matches = [
                 m for m in scanner.calib_frames(path)
                 if _matches(m, "flat", target_config, filter_name)
+                and (usable is None or usable(m))
             ]
             if matches:
-                pooled = matches
+                # ``pooled`` holds at most unusable explicit frames here.
+                kept = {_path_key(m.path) for m in pooled}
+                pooled = pooled + [m for m in matches if _path_key(m.path) not in kept]
                 beyond = True
                 break
         else:
@@ -694,8 +764,54 @@ def pool_flat_frames_window(
         pooled, kind="flat", filter_name=filter_name, current_night=current_night,
         window_nights=window_nights, target_frames=target_frames,
         beyond_window=beyond, n_explicit_only=n_explicit_only,
-        night_name=night_dir.name, reuse=reuse,
+        night_name=night_dir.name, reuse=reuse, n_unusable=n_unusable,
     )
+
+
+def _flat_level_check(
+    config: CameraConfig,
+    *,
+    bias_metas: Sequence[FrameMeta],
+    night_dir: Path,
+    scanner: NightScanner,
+    profile: InstrumentProfile,
+    settings: Settings,
+) -> Callable[[FrameMeta], bool] | None:
+    """The predicate "this raw flat can pass the master builder's level cut",
+    or ``None`` when the profile has no saturation level (the builder then has
+    no cut).  ``bias_metas`` are the bias frames already at hand; without one
+    matching ``config`` those of the night itself are used."""
+    saturation = profile.saturation_adu
+    if saturation is None:
+        return None
+    low = settings.calib.flat_min_level_frac * saturation
+    high = settings.calib.flat_max_level_frac * saturation
+    cache: dict[str, float | None] = {}
+
+    def bias_level() -> float | None:
+        if "bias" not in cache:
+            matching = [m for m in bias_metas if _matches(m, "bias", config, None)] or [
+                m for m in scanner.calib_frames(night_dir) if _matches(m, "bias", config, None)
+            ]
+            levels = [scanner.raw_level(m.path) for m in matching[:_LEVEL_BIAS_FRAMES]]
+            found = [v for v in levels if v is not None]
+            cache["bias"] = float(np.median(found)) if found else None
+        return cache["bias"]
+
+    def usable(meta: FrameMeta) -> bool:
+        level = scanner.raw_level(meta.path)
+        if level is None:
+            return True
+        bias = bias_level()
+        ok = low <= level < saturation if bias is None else low <= level - bias <= high
+        if not ok:
+            logger.debug(
+                "flat level check: %s not counted (raw level %.1f, bias %s, range [%.1f, %.1f])",
+                meta.path, level, "unknown" if bias is None else f"{bias:.1f}", low, high,
+            )
+        return ok
+
+    return usable
 
 
 def infer_science_night(science_metas: Sequence[FrameMeta]) -> tuple[Path, date] | None:
@@ -865,6 +981,17 @@ def apply_window_pools(
             if config is None:
                 continue
             tile_pattern = tile_gain_pattern_for(profile, config[0])
+            usable = None
+            if opts.flat_pool_level_check:
+                usable = _flat_level_check(
+                    config,
+                    bias_metas=[
+                        *(bias_sel.metas if bias_sel is not None else ()),
+                        *(m for m in metas if m.frame_type == "bias"),
+                    ],
+                    night_dir=night_dir, scanner=scanner,
+                    profile=profile, settings=settings,
+                )
             flat_sel = pool_flat_frames_window(
                 night_dir, current_night,
                 target_config=config,
@@ -878,6 +1005,7 @@ def apply_window_pools(
                 fallback_max_nights=settings.calib.fallback_max_nights_flat,
                 master_roots=opts.flat_master_roots,
                 gain_pattern=tile_pattern.label if tile_pattern is not None else None,
+                usable=usable,
             )
             out = [
                 m for m in out

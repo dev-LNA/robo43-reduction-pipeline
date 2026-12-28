@@ -214,6 +214,8 @@ def master_files(calibdir: Path) -> list[tuple[Path, str]]:
         ("mask.fits", "mask"),
     ):
         found.extend((path, cal_type) for path in sorted(calibdir.glob(pattern)))
+        # Per-camera-configuration masters (robo43 reduce, split_by_config).
+        found.extend((path, cal_type) for path in sorted(calibdir.glob(f"cfg_*/{pattern}")))
     return found
 
 
@@ -452,8 +454,18 @@ def _photometry_values(headers: _Headers) -> dict[str, Any]:
     }
 
 
+#: Raw INSTMODE spellings (upper case) of the processed-table modes.
+_INSTMODE_ALIASES = {
+    "PHOT": "PHOTOMETRY",
+    "POLAR": "POLARIMETRY",
+    "PHOTOPOLARIMETRY": "POLARIMETRY",
+    "POLARIMETRY": "POLARIMETRY",
+}
+
+
 def _instmode(frame: RawFrame) -> str:
     mode = (frame.instmode or "PHOTOMETRY").strip().upper()
+    mode = _INSTMODE_ALIASES.get(mode, mode)
     if mode not in INSTMODES:
         logger.warning(
             "raw frame %s has unknown INSTMODE %r; treating it as PHOTOMETRY", frame.id, mode
@@ -525,6 +537,8 @@ def _ingest_frame(
 ) -> None:
     """The writes of one frame; the caller holds the transaction."""
     frame, master = tables["processed_table"], tables["calib_master"]
+    subdir = _str(headers.sci.get("CALSUB")) if headers else None
+    master_dir = calibdir / subdir if subdir else calibdir
     for column, keyword in (
         ("bias_id", "BIASFIL"),
         ("dark_id", "DARKFIL"),
@@ -536,7 +550,7 @@ def _ingest_frame(
         if name is None:
             continue
         values[column] = conn.execute(
-            select(master.c.id).where(master.c.product_path == str(calibdir / name))
+            select(master.c.id).where(master.c.product_path == str(master_dir / name))
         ).scalar()
         if values[column] is None:
             logger.warning("%s=%s of %s is not an ingested master", keyword, name, headers.path)

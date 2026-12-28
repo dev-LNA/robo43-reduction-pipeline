@@ -10,6 +10,7 @@ does not use fixtures or conftest.py, matching tests/test_flat_pool.py.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import logging
 from datetime import date
 from pathlib import Path
@@ -457,6 +458,93 @@ def test_flat_pool_zero_in_window_without_roots_uses_old_beyond_window_fallback(
     assert sel.beyond_window is True
     assert sel.nights == ("20231201",)
     assert len(sel.metas) == 4
+
+
+# --------------------------------------------------------------------------
+# flat level check
+# --------------------------------------------------------------------------
+
+# _profile(): saturation 60000, level cut [12000, 42000].  Bias level 1000.
+
+
+def _flats(directory: Path, prefix: str, n: int, level: float) -> list[Path]:
+    return [
+        _write(directory / f"{prefix}_{i:02d}.fits", frame_type="flat", level=level)
+        for i in range(n)
+    ]
+
+
+def _level_night(tmp_path, *, bias=True, **calib):
+    """Night 0: 20 saturated flats (also explicit, as in ``robo43 reduce``);
+    night -1: 20 bias-level flats; night +1: 20 good ones."""
+    root = tmp_path / "raw"
+    own = root / "20240120"
+    bad = _flats(own, "sat", 20, 65535.0)
+    if bias:
+        _night(root, "20240120", bias=3)
+    _flats(root / "20240119", "low", 20, 1000.0)
+    good = _flats(root / "20240121", "good", 20, 20000.0)
+    sci = _write(own / "sci.fits", frame_type="science")
+    biases = sorted(own.glob("bias_*.fits"))
+    metas = _metas([sci, *biases, *bad])
+    profile = _profile(flat_pool=True, flat_pool_window_nights=30, **calib)
+    res = apply_window_pools(
+        metas, profile=profile, settings=_settings(),
+        night_dir=own, current_night=date(2024, 1, 20),
+    )
+    return res.flats["R"], good
+
+
+@pytest.mark.parametrize("bias", [True, False])
+def test_flat_level_check_reaches_good_neighbour_night(tmp_path, bias):
+    sel, good = _level_night(tmp_path, bias=bias)
+    assert sel.nights == ("20240120", "20240121")
+    assert set(good) <= {m.path for m in sel.metas}
+    # own explicit frames stay but do not count; scanned bad ones are left out
+    assert len(sel.metas) == 40 and sel.n_unusable == 20 and not sel.short
+
+
+def test_flat_level_check_off_counts_every_flat(tmp_path):
+    sel, good = _level_night(tmp_path, flat_pool_level_check=False)
+    assert sel.nights == ("20240120",)
+    assert len(sel.metas) == 20 and sel.n_unusable == 0 and not sel.short
+    assert not set(good) & {m.path for m in sel.metas}
+
+
+def test_flat_level_check_subtracts_the_bias_level(tmp_path):
+    """42500 raw is above the upper bound, but not once the bias is removed."""
+    root = tmp_path / "raw"
+    own = _night(root, "20240120", bias=3)
+    _flats(own, "high", 3, 42500.0)
+    _flats(own, "faint", 3, 12500.0)    # 11500 after the bias: below the cut
+    sci = _write(own / "sci.fits", frame_type="science")
+    res = apply_window_pools(
+        _metas([sci]), profile=_profile(flat_pool=True, flat_pool_window_nights=30),
+        settings=_settings(), night_dir=own, current_night=date(2024, 1, 20),
+    )
+    assert sorted(m.path.name for m in res.flats["R"].metas) == [
+        "high_00.fits", "high_01.fits", "high_02.fits",
+    ]
+
+
+def test_flat_level_check_short_of_usable_flats_reuses_a_master(tmp_path):
+    red = tmp_path / "reduced"
+    master = _write_master(red, "20240112")
+    sel, _ = _level_night(tmp_path, flat_pool_target_frames=25, flat_master_roots=(str(red),))
+    assert sel.short and sel.reuse is not None and sel.reuse.path == master
+
+
+def test_night_scanner_raw_level_reads_compressed_frames_once(tmp_path):
+    data = np.full((64, 64), 415, dtype=np.uint16)
+    path = tmp_path / "flat.fits.fz"
+    fits.HDUList([fits.PrimaryHDU(), fits.CompImageHDU(data)]).writeto(path)
+    profile = _profile()
+    profile = dataclasses.replace(profile, layout=InstrumentLayout(science_hdu=1))
+    scanner = NightScanner(profile, _settings())
+    assert scanner.raw_level(path) == 415.0
+    path.unlink()
+    assert scanner.raw_level(path) == 415.0
+    assert scanner.raw_level(tmp_path / "missing.fits") is None
 
 
 # --------------------------------------------------------------------------

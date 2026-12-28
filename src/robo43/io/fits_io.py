@@ -153,12 +153,55 @@ def science_hdus(
 def read_image(
     path: str | os.PathLike[str], profile: InstrumentProfile, *, hdu: int | str | None = None
 ) -> tuple[np.ndarray, fits.Header]:
-    """Read one image HDU as float32 data with BSCALE/BZERO applied."""
+    """Read one image HDU as float32 data with BSCALE/BZERO applied.
+
+    A 3-D (kinetics) cube is collapsed to the mean of its planes; see
+    :func:`read_image_peak`.
+    """
+    data, header, _peak = read_image_peak(path, profile, hdu=hdu)
+    return data, header
+
+
+def read_image_peak(
+    path: str | os.PathLike[str], profile: InstrumentProfile, *, hdu: int | str | None = None
+) -> tuple[np.ndarray, fits.Header, np.ndarray | None]:
+    """:func:`read_image` plus, for a 3-D cube, the per-pixel maximum over its planes.
+
+    A cube (NAXIS = 3) is returned as the 2-D MEAN of its planes, so EXPTIME
+    stays the exposure of one plane and ADU levels stay comparable with single
+    frames. The returned header is 2-D and carries ``NCOLLAPS`` (number of
+    planes) and ``COLLMETH``; the read noise of the result is the per-read value
+    divided by sqrt(NCOLLAPS). The third item is the maximum over the planes
+    (for saturation tests, which a mean would hide), or ``None`` for a 2-D
+    image. Planes are read one at a time.
+    """
     with open_fits(path) as hdul:
         chosen = hdul[hdu] if hdu is not None else science_hdus(hdul, profile)[0]
-        data = np.array(chosen.data, dtype=np.float32)
+        if int(chosen.header.get("NAXIS", 0) or 0) != 3:
+            data = np.array(chosen.data, dtype=np.float32)
+            header = chosen.header.copy()
+            return data, header, None
         header = chosen.header.copy()
-    return data, header
+        n_planes = int(header["NAXIS3"])
+        if n_planes < 1:
+            msg = f"{path}: data cube with NAXIS3 = {n_planes}"
+            raise ValueError(msg)
+        shape = (int(header["NAXIS2"]), int(header["NAXIS1"]))
+        total = np.zeros(shape, dtype=np.float64)
+        peak = np.full(shape, -np.inf, dtype=np.float32)
+        for i in range(n_planes):
+            plane = np.asarray(chosen.section[i, :, :], dtype=np.float32)
+            total += plane
+            np.fmax(peak, plane, out=peak)
+        data = (total / n_planes).astype(np.float32)
+    # The raw integer scaling cards do not describe the float32 result.
+    for key in ("NAXIS3", "BZERO", "BSCALE", "BLANK"):
+        header.remove(key, ignore_missing=True)
+    header["NAXIS"] = 2
+    header["BITPIX"] = -32
+    header["NCOLLAPS"] = (n_planes, "planes of the raw cube collapsed")
+    header["COLLMETH"] = ("mean", "cube collapse method (EXPTIME is per plane)")
+    return data, header, peak
 
 
 def read_header(

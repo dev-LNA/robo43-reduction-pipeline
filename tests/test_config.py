@@ -134,6 +134,17 @@ def test_science_sections_constant_used_for_hash():
     assert set(SCIENCE_SECTIONS) == {"astrometry", "calib", "coadd", "photometry", "targets"}
 
 
+def test_polarimetry_change_leaves_config_hash_and_changes_polarimetry_hash():
+    baseline = load_settings(use_user_config=False, env={})
+    variant = load_settings(use_user_config=False, env={}, cli={"polarimetry.theta0_deg": 12.5})
+    assert variant.config_hash() == baseline.config_hash()
+    assert variant.polarimetry_config_hash() != baseline.polarimetry_config_hash()
+    assert len(baseline.polarimetry_config_hash()) == 16
+
+    science = load_settings(use_user_config=False, env={}, cli={"calib.combine_method": "median"})
+    assert science.polarimetry_config_hash() != baseline.polarimetry_config_hash()
+
+
 def test_strict_and_assume_profile_defaults_rejected():
     with pytest.raises(ConfigError):
         load_settings(
