@@ -492,6 +492,8 @@ def test_no_logger_in_slots():
         "bias_source_nights",
         "flat_fallback",
         "flat_source_nights",
+        "mask_path",
+        "_identity",
     }
     actual_slots = set(CalibrationSet.__slots__)
     assert actual_slots == expected_slots

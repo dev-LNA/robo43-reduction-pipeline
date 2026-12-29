@@ -78,6 +78,7 @@ from robo43.calib.gain import tile_gain_pattern_for
 from robo43.exceptions import ConfigError
 from robo43.io.fits_io import iter_fits_files, open_fits, science_hdus
 from robo43.io.headers import read_meta
+from robo43.products.versioning import new_uuid
 
 if TYPE_CHECKING:
     from robo43.config import Settings
@@ -640,6 +641,9 @@ def install_master_flat(
             header = hdul[0].header
             night = choice.night.strftime("%Y%m%d")
             header["CALFBACK"] = (True, "Calibration borrowed from a previous night")
+            # The copy is a new file with its own cards, so it gets its own identity.
+            header["PRODUUID"] = (new_uuid(), "uuid4 of this master")
+            header.remove("PRODSUPR", ignore_missing=True)
             if "FLATNGT" not in header and "FLATN1" not in header:
                 header["FLATNGT"] = (night, "Source night(s) of this master flat")
             header["FLATREUS"] = (True, "Master flat reused from another night")

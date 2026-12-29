@@ -238,6 +238,23 @@ def read_header(
         return header
 
 
+def raw_file_name(path: str | os.PathLike[str]) -> str:
+    """The name the observatory gave a raw frame: the contract's ``RAWFILE``.
+
+    The first non-empty ``FILENAME`` card of any HDU, else the basename of ``path``. lnapgdb
+    keys frames on this card, which for some cameras is not the name of the file on disk.
+    """
+    try:
+        with open_fits(path) as hdul:
+            for hdu in hdul:
+                value = str(hdu.header.get("FILENAME") or "").strip()
+                if value:
+                    return value
+    except Exception:  # an unreadable file still needs a name for its status row
+        pass
+    return Path(path).name
+
+
 def parse_region(spec: str) -> tuple[slice, slice]:
     """Parse an IRAF-style ``"[x1:x2,y1:y2]"`` region into numpy ``(row, col)`` slices.
 

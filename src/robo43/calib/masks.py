@@ -23,6 +23,7 @@ from robo43.config import CalibSettings
 from robo43.exceptions import CalibrationError
 from robo43.io.fits_io import write_fits
 from robo43.products.dq import DQ, DQ_DTYPE, dq_bintable, dq_summary
+from robo43.products.versioning import master_uuid, new_uuid, superseded_root, write_versioned
 
 logger = logging.getLogger(__name__)
 
@@ -124,20 +125,32 @@ class MaskSet:
         all_cards = self.header_cards() + list(cards or [])
         for name, value, comment in all_cards:
             dq_hdu.header[name] = (value, comment)
+        uid = new_uuid()
+        old = master_uuid(path) if path.is_file() else None
+        for header in (primary.header, dq_hdu.header):
+            header["PRODUUID"] = (uid, "uuid4 of this master")
+            if old is not None:
+                header["PRODSUPR"] = (old, "replaced PRODUUID")
         catflags_hdu = dq_bintable()
         hdulist = fits.HDUList([primary, dq_hdu, catflags_hdu])
 
-        tmp_path = Path(str(path) + ".tmp")
-        try:
-            hdulist.writeto(tmp_path, overwrite=True)
-            with tmp_path.open("rb+") as f:
-                f.flush()
-                os.fsync(f.fileno())
-            Path(tmp_path).replace(path)
-        except BaseException:
-            if tmp_path.exists():
-                tmp_path.unlink()
-            raise
+        def _write(target: Path) -> None:
+            tmp_path = Path(str(target) + ".tmp")
+            try:
+                hdulist.writeto(tmp_path, overwrite=True)
+                with tmp_path.open("rb+") as f:
+                    f.flush()
+                    os.fsync(f.fileno())
+                tmp_path.replace(target)
+            except BaseException:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+                raise
+
+        if old is None:
+            _write(path)
+        else:
+            write_versioned(path, _write, root=superseded_root(path.parent), uid=old)
         return path
 
     @classmethod

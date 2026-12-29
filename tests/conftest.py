@@ -1,9 +1,24 @@
 """Shared pytest fixtures for the test suite."""
 
+import sys
+
 import pytest
 
 from robo43.config import load_settings
+from robo43.photometry import gaia_zp
 from tests.fixtures.make_synthetic import make_synthetic_night
+
+
+@pytest.fixture(autouse=True)
+def _no_gaia_network(monkeypatch):
+    """No test reaches a live Gaia service (the calibration is on by default):
+    the cone query fails and ``gaiaxpy`` looks not installed."""
+
+    def _offline(*_args, **_kwargs):
+        raise ConnectionError("network access is disabled in tests")
+
+    monkeypatch.setattr(gaia_zp, "_default_gaia_cone_query", _offline)
+    monkeypatch.setitem(sys.modules, "gaiaxpy", None)
 
 
 @pytest.fixture

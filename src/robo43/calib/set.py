@@ -39,6 +39,7 @@ from astropy.io import fits
 from robo43.calib.dark import DarkEntry, DarkSelection, select_dark
 from robo43.calib.gain import DEFAULT_GAIN_MEASUREMENTS_NAME, GainMeasurement, GainMeasurementSet
 from robo43.calib.masks import MaskSet
+from robo43.products.versioning import master_uuid
 from robo43.provenance import sha256_file
 
 if TYPE_CHECKING:
@@ -100,6 +101,10 @@ class CalibrationSet:
     bias_source_nights: tuple[str, ...] = ()
     flat_fallback: dict[str, bool] = field(default_factory=dict)
     flat_source_nights: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    mask_path: Path | None = None
+    _identity: dict[Path, tuple[str, str, bool]] = field(
+        default_factory=dict, repr=False, compare=False
+    )
 
     @classmethod
     def load(
@@ -138,6 +143,7 @@ class CalibrationSet:
         dark_current_map = None
         dark_current_path = None
         mask = None
+        mask_path = None
         gain_measurements = GainMeasurementSet({})
         bias_fallback = False
         bias_source_nights: tuple[str, ...] = ()
@@ -334,6 +340,7 @@ class CalibrationSet:
             if mask_file.exists():
                 try:
                     mask = MaskSet.read(mask_file)
+                    mask_path = mask_file
                 except Exception as e:
                     logger.warning("failed to read mask %s: %s", mask_file, e)
                     mask = None
@@ -359,7 +366,25 @@ class CalibrationSet:
             bias_source_nights=bias_source_nights,
             flat_fallback=flat_fallback,
             flat_source_nights=flat_source_nights,
+            mask_path=mask_path,
         )
+
+    def identity(self, path: Path | None) -> tuple[str, str, bool]:
+        """``(PRODUUID, sha256, borrowed)`` of a master file, read once per file.
+
+        ``('NONE', 'NONE', False)`` without a master (or when its file cannot be read).
+        """
+        if path is None:
+            return ("NONE", "NONE", False)
+        if path not in self._identity:
+            try:
+                sha = sha256_file(path)
+                borrowed = bool(fits.getheader(path, 0).get("CALFBACK", False))
+                self._identity[path] = (master_uuid(path, sha), sha, borrowed)
+            except Exception as e:
+                logger.warning("cannot identify master %s: %s", path, e)
+                return ("NONE", "NONE", False)
+        return self._identity[path]
 
     def flat_for(self, filter_name: str) -> tuple[np.ndarray | None, Path | None]:
         """Return the flat array and path for a filter, or (None, None).

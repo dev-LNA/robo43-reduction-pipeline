@@ -3,29 +3,52 @@
 ``primary_table`` holds the common header keywords as quoted upper-case columns; the
 instrument child table (``INSTRUME.lower()``) holds ``FILTER`` and ``INSTMODE``.  There is no
 night column: the night is the ``/YYYYMMDD/`` folder of ``raw_path``.
+
+Which frames count as processed is read, never written, from ``processed_table`` of the raw
+schema (lnapgdb fills it) and from the manifests lnapgdb has not loaded yet.
 """
 
 from __future__ import annotations
 
+import json
+import logging
+import os
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import Column, Float, Integer, MetaData, Table, Text, exists, or_, select
+from sqlalchemy import (
+    Boolean,
+    Column,
+    Float,
+    Integer,
+    MetaData,
+    Table,
+    Text,
+    exists,
+    inspect,
+    or_,
+    select,
+    true,
+)
 
-from robo43.db.models import RAW_PARENT, build_metadata, reduced_tables
+from robo43.db.models import RAW_PARENT
 from robo43.exceptions import DatabaseError
+from robo43.products.manifest import MANIFEST_ARCHIVE, MANIFEST_NAME
 
 if TYPE_CHECKING:
     from sqlalchemy.engine import Engine
 
     from robo43.config import Settings
 
+logger = logging.getLogger(__name__)
+
 __all__ = [
     "RawFrame",
+    "delivered_frames",
     "frames_by_path",
     "instrument_table_name",
     "night_of",
@@ -149,6 +172,55 @@ def raw_tables(schema_raw: str, instrument_table: str | None = None) -> tuple[Ta
     return primary, child
 
 
+def _optional_table(
+    engine: Engine, name: str, schema: str | None, *columns: Column
+) -> Table | None:
+    """A table lnapgdb may not have created yet: None when it is not there."""
+    if not inspect(engine).has_table(name, schema=schema):
+        return None
+    return Table(name, MetaData(), *columns, schema=schema)
+
+
+def delivered_frames(
+    engine: Engine, settings: Settings, outroot: str | Path, config_hash: str
+) -> tuple[set[str], set[tuple[str | None, str]]]:
+    """Frames delivered but not loaded: their raw paths and ``(night, rawfile)`` pairs.
+
+    Taken from the ``ok`` / ``degraded`` entries of every manifest (current and replaced) of
+    the nights under ``outroot`` made with ``config_hash``. A manifest that ``processed_load``
+    records as loaded is skipped: ``processed_table`` speaks for its frames.
+    """
+    loads = _optional_table(
+        engine, "processed_load", settings.db.schema_raw or None,
+        Column("manifest_uuid", Text), Column("status", Text),
+    )
+    loaded: set[str] = set()
+    if loads is not None:
+        with engine.connect() as conn:
+            query = select(loads.c.manifest_uuid).where(loads.c.status == "loaded")
+            loaded = {str(row[0]) for row in conn.execute(query)}
+
+    paths: set[str] = set()
+    names: set[tuple[str | None, str]] = set()
+    root = Path(outroot)
+    found = [*root.glob(f"*/{MANIFEST_NAME}"), *root.glob(f"*/{MANIFEST_ARCHIVE}/*.json")]
+    for path in sorted(found):
+        try:
+            manifest = json.loads(path.read_text())
+            if (
+                manifest["pipeline"]["config_hash"] != config_hash
+                or manifest["manifest_uuid"] in loaded
+            ):
+                continue
+            for frame in manifest["frames"]:
+                if frame["status"] in ("ok", "degraded"):
+                    paths.add(os.path.abspath(frame["rawpath"]))  # noqa: PTH100
+                    names.add((manifest["night"], frame["rawfile"]))
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            logger.warning("cannot read the manifest %s: %s", path, exc)
+    return paths, names
+
+
 def select_raw(
     engine: Engine,
     settings: Settings,
@@ -164,12 +236,14 @@ def select_raw(
     unprocessed_config_hash: str | None = None,
     limit: int | None = None,
     raw_table: str | None = None,
+    outroot: str | Path | None = None,
 ) -> list[RawFrame]:
     """Raw frames of ``instrume`` matching every given criterion, ordered by ``DATE-OBS``.
 
-    ``unprocessed_config_hash`` drops frames that already have a ``processed_table`` row with
-    that hash and a status of ``reduced`` / ``reduced_degraded``.  Frames without a
-    ``raw_path`` cannot be processed and are never returned.
+    ``unprocessed_config_hash`` drops frames that already have a current ``processed_table`` row
+    (raw schema; a missing table means none) with that hash and a status of ``reduced`` /
+    ``reduced_degraded``, and with ``outroot`` those of :func:`delivered_frames`.  Frames
+    without a ``raw_path`` cannot be processed and are never returned.
     """
     p, s = raw_tables(
         settings.db.schema_raw, instrument_table_name(instrume, raw_table)
@@ -215,23 +289,41 @@ def select_raw(
     if exptime_min is not None:
         query = query.where(p.c["EXPTIME"] >= exptime_min)
     if unprocessed_config_hash is not None:
-        md = build_metadata(settings.db.schema_reduced, settings.db.schema_raw)
-        done = reduced_tables(md)["processed_table"]
-        query = query.where(
-            ~exists()
-            .where(
-                done.c.raw_id == p.c.id,
-                done.c.config_hash == unprocessed_config_hash,
-                done.c.proc_status.in_(DONE_STATUSES),
-            )
-            .correlate(p)
+        schema = settings.db.schema_raw or None
+        done = _optional_table(
+            engine, "processed_table", schema,
+            Column("raw_id", Integer), Column("config_hash", Text),
+            Column("proc_status", Text), Column("is_current", Boolean),
         )
+        if done is None:
+            logger.warning(
+                "no processed_table in schema %s: no frame counts as processed there", schema
+            )
+        else:
+            query = query.where(
+                ~exists()
+                .where(
+                    done.c.raw_id == p.c.id,
+                    done.c.config_hash == unprocessed_config_hash,
+                    done.c.is_current.is_(true()),
+                    done.c.proc_status.in_(DONE_STATUSES),
+                )
+                .correlate(p)
+            )
 
     with engine.connect() as conn:
         frames = [RawFrame(**row._asdict()) for row in conn.execute(query)]
     if nights:
         # The LIKE above is only a prefilter: the night is the folder the file sits in.
         frames = [f for f in frames if _folder_night(f.raw_path) in nights]
+    if unprocessed_config_hash is not None and outroot is not None:
+        paths, names = delivered_frames(engine, settings, outroot, unprocessed_config_hash)
+        frames = [
+            f
+            for f in frames
+            if os.path.abspath(f.raw_path) not in paths  # noqa: PTH100
+            and (f.night, f.filename) not in names
+        ]
     return frames[:limit] if limit is not None else frames
 
 

@@ -2,9 +2,13 @@
 
 Layout: an empty primary HDU whose header describes the sequence, then the binary
 tables ``POLSRC`` (one row per beam pair at its best aperture), ``POLAPER`` (pair
-x aperture) and ``POLFRAME`` (one row per input frame).  Pixel coordinates are
-0-based; Stokes parameters and P are fractions, not percent; fluxes are in
-electrons (``TUNIT`` ``ct``, because FITS has no electron unit).
+x aperture), ``POLFRAME`` (one row per input frame) and ``POLPOS`` (pair x
+aperture x measured frame: the beam fluxes the Stokes fit used).  Pixel
+coordinates are 0-based; Stokes parameters and P are fractions, not percent.
+Fluxes are in the unit of the input frames, card ``FLUXUNIT``: electrons
+(``TUNIT`` ``ct``, because FITS has no electron unit) or ``adu``.  The formulas
+that recompute ``q``, ``u``, ``p`` and ``theta`` from ``POLPOS`` and the header
+are in ``docs/CONTRACT_lnapgdb.md`` section 5b.
 """
 
 from __future__ import annotations
@@ -26,6 +30,7 @@ from robo43.polarimetry.flags import SequenceFail
 __all__ = [
     "APERTURE_COLUMNS",
     "FRAME_COLUMNS",
+    "POSITION_COLUMNS",
     "SOURCE_COLUMNS",
     "SequenceProduct",
     "read_sequence_product",
@@ -60,6 +65,24 @@ FRAME_COLUMNS = (
     ("dy", "f8", "pix"),
     ("raw_name", "U", None),
     ("product_path", "U", None),
+    ("rawfile", "U", None),
+    ("product_uuid", "U", None),
+    ("exptime", "f8", "s"),
+)
+#: One row per pair x aperture x measured frame; ``frame`` is the 0-based row of POLFRAME.
+#: ``e`` / ``o`` follow the ``EBEAM`` card; errors are 1 sigma, sky is per pixel.
+POSITION_COLUMNS = (
+    ("id", "i4", None),
+    ("aper_px", "f8", "pix"),
+    ("frame", "i4", None),
+    ("position", "i4", None),
+    ("psi", "f8", "deg"),
+    ("flux_e", "f8", "count"), ("err_e", "f8", "count"),
+    ("flux_o", "f8", "count"), ("err_o", "f8", "count"),
+    ("z", "f8", None),
+    ("in_k", "bool", None),
+    ("flags", "i4", None),
+    ("sky_e", "f4", "count/pix"), ("sky_o", "f4", "count/pix"),
 )
 
 _HEADER_KEYS = (
@@ -67,6 +90,9 @@ _HEADER_KEYS = (
     "BEAMDX", "BEAMDY", "BEAMSCAT", "NPAIRS", "THETA0", "POLSIGN", "QINST", "UINST",
     "KMIN", "KMAX", "PIPEVER", "PIPEGIT", "PIPECFG", "POLCFG", "STATUS", "FAILFLAG",
 )
+
+#: Count units of the schemas and what they become for inputs left in ADU.
+_ADU_UNITS = {"count": "adu", "count/pix": "adu/pix"}
 
 
 @dataclass
@@ -77,13 +103,19 @@ class SequenceProduct:
     sources: Table
     apertures: Table
     frames: Table
+    positions: Table
 
 
 def _ascii(value: Any) -> str:
     return str(value).encode("ascii", "replace").decode("ascii")
 
 
-def _table(data: Any, schema: tuple[tuple[str, str, str | None], ...], name: str) -> Table:
+def _table(
+    data: Any,
+    schema: tuple[tuple[str, str, str | None], ...],
+    name: str,
+    flux_unit: str | None = None,
+) -> Table:
     """Coerce a Table, mapping of columns or list of row dicts to the schema."""
     if data is None:
         given = Table()
@@ -112,6 +144,8 @@ def _table(data: Any, schema: tuple[tuple[str, str, str | None], ...], name: str
             continue
         missing = np.nan if dtype.startswith("f") else 0
         filled = [missing if v is None or v is np.ma.masked else v for v in values]
+        if flux_unit == "adu":
+            unit = _ADU_UNITS.get(unit, unit)
         out[column] = Column(np.array(filled, dtype=dtype), unit=unit)
     known = {column for column, _, _ in schema}
     for column in given.colnames:
@@ -168,6 +202,7 @@ def write_sequence_product(
     sources: Any,
     apertures: Any,
     frames: Any,
+    positions: Any = None,
     overwrite: bool = False,
 ) -> Path:
     """Write one sequence product atomically and return its path.
@@ -175,7 +210,7 @@ def write_sequence_product(
     ``meta`` maps header keywords (``INSTRUME``, ``NIGHT``, ...; ``POSITIONS`` is
     stored as ``POSLIST``) to values; ``None`` and non-finite values are omitted.
     ``PIPEVER``, ``PIPEGIT``, ``FAILFLAG`` and ``STATUS`` are filled in when
-    absent.  The three tables may be astropy tables, mappings of columns or lists
+    absent.  The four tables may be astropy tables, mappings of columns or lists
     of row dicts; missing columns are filled with NaN (floats), 0 or ''.
     """
     hdus: list[Any] = [fits.PrimaryHDU(header=_primary_header(meta))]
@@ -183,8 +218,9 @@ def write_sequence_product(
         ("POLSRC", sources, SOURCE_COLUMNS),
         ("POLAPER", apertures, APERTURE_COLUMNS),
         ("POLFRAME", frames, FRAME_COLUMNS),
+        ("POLPOS", positions, POSITION_COLUMNS),
     ):
-        hdu = fits.table_to_hdu(_table(data, schema, name))
+        hdu = fits.table_to_hdu(_table(data, schema, name, meta.get("FLUXUNIT")))
         hdu.name = name
         hdus.append(hdu)
     return write_fits(path, hdus, overwrite=overwrite)
@@ -195,8 +231,16 @@ def read_sequence_product(path: str | os.PathLike[str]) -> SequenceProduct:
     skip = {"SIMPLE", "BITPIX", "NAXIS", "EXTEND", "CHECKSUM", "DATASUM", "COMMENT", "HISTORY"}
     with fits.open(path) as hdul:
         meta = {k: v for k, v in hdul[0].header.items() if k and k not in skip}
-    tables = [
-        Table.read(path, hdu=name, format="fits", character_as_bytes=False, mask_invalid=False)
-        for name in ("POLSRC", "POLAPER", "POLFRAME")
-    ]
-    return SequenceProduct(meta, *tables)
+        names = [n for n in ("POLSRC", "POLAPER", "POLFRAME", "POLPOS") if n in hdul]
+    tables = {
+        name: Table.read(
+            path, hdu=name, format="fits", character_as_bytes=False, mask_invalid=False
+        )
+        for name in names
+    }
+    positions = tables.get("POLPOS")
+    if positions is None:  # written before the per-position table
+        positions = _table(None, POSITION_COLUMNS, "POLPOS")
+    return SequenceProduct(
+        meta, tables["POLSRC"], tables["POLAPER"], tables["POLFRAME"], positions
+    )

@@ -18,9 +18,10 @@ import numpy as np
 from astropy.io import fits
 
 from robo43.exceptions import CalibrationError
-from robo43.io.fits_io import write_fits
+from robo43.io.fits_io import raw_file_name, write_fits
 from robo43.io.meta import FrameMeta
 from robo43.products.dq import DQ_DTYPE
+from robo43.products.versioning import master_uuid, new_uuid, superseded_root, write_versioned
 
 logger = logging.getLogger(__name__)
 
@@ -33,13 +34,19 @@ def input_cards(
     """Header cards naming the raw frames behind a master.
 
     ``IMCMBnnn`` (IRAF convention) is the basename of each frame combined, ``IMREJnnn`` that of
-    each frame left out.  No comment, so a long file name is never truncated.
+    each frame left out.  Where a raw header's ``FILENAME`` differs from the basename,
+    ``ORCMBnnn`` / ``ORREJnnn`` carry it for the manifest.  No comment, so a long file name is
+    never truncated.
     """
-    return [
-        (f"{prefix}{i:03d}", Path(meta.path).name, "")
-        for prefix, metas in (("IMCMB", accepted), ("IMREJ", rejected))
-        for i, meta in enumerate(metas, start=1)
-    ]
+    cards: list[tuple[str, Any, str]] = []
+    for prefix, original, metas in (("IMCMB", "ORCMB", accepted), ("IMREJ", "ORREJ", rejected)):
+        for i, meta in enumerate(metas, start=1):
+            name = Path(meta.path).name
+            cards.append((f"{prefix}{i:03d}", name, ""))
+            given = raw_file_name(meta.path)
+            if given != name:
+                cards.append((f"{original}{i:03d}", given, ""))
+    return cards
 
 
 @dataclass(slots=True)
@@ -61,6 +68,7 @@ class MasterFrame:
         primary.header["BUNIT"] = self.bunit
         for name, value, comment in self.header_cards:
             primary.header[name] = (value, comment)
+        primary.header["PRODUUID"] = (new_uuid(), "uuid4 of this master")
         for line in self.history:
             primary.header.add_history(line)
 
@@ -87,8 +95,23 @@ class MasterFrame:
         return fits.HDUList(hdus)
 
     def write(self, path: str | Path, *, overwrite: bool = False) -> Path:
-        """Write this master frame to ``path``, atomically."""
-        written = write_fits(path, self.to_hdulist(), overwrite=overwrite)
+        """Write this master frame to ``path``, atomically.
+
+        A master being replaced is kept under the night's ``superseded/`` directory.
+        """
+        path = Path(path)
+        hdul = self.to_hdulist()
+        if overwrite and path.is_file():
+            old = master_uuid(path)
+            hdul[0].header["PRODSUPR"] = (old, "replaced PRODUUID")
+            written = write_versioned(
+                path,
+                lambda staged: write_fits(staged, hdul, overwrite=True),
+                root=superseded_root(path.parent),
+                uid=old,
+            )
+        else:
+            written = write_fits(path, hdul, overwrite=overwrite)
         self.path = written
         return written
 

@@ -31,13 +31,22 @@ grid_sample = true
 
 [photometry]
 instrumental_zp = 20.0
-aperture_radii_arcsec = [2.0, 3.0, 4.0, 6.0, 8.0]
+# Aperture DIAMETERS, arcsec.  The legacy key aperture_radii_arcsec (radii) is
+# still accepted: it is converted x2 with a deprecation warning.
+aperture_diameters_arcsec = [1.5, 3.0, 4.5, 6.0, 12.0]
 detect_thresh = 1.5
 analysis_thresh = 1.5
 detect_minarea = 5
 detect_filter = "tophat_3.0_3x3.conv"
+# Detection convolution filter: 0 = SExtractor's 3x3 default.conv; > 0 = a
+# Gaussian with FWHM = this fraction of the frame's seeing (a full-seeing filter
+# merges close pairs).
+detect_kernel_scale = 0.0
 deblend_nthresh = 32
 deblend_mincont = 0.005
+# Smallest area (px) of a deblended child above its saddle (detection itself still
+# needs detect_minarea); larger values leave close pairs merged.
+deblend_minarea = 1
 back_size = 64
 back_filtersize = 3
 seeing_fwhm_arcsec = 4.0
@@ -55,10 +64,24 @@ reference_catalog = "gaia"
 zp_sigma_clip = 3.0
 zp_min_stars = 10
 zp_rms_max = 0.05
+# Fewer detected sources than this sets FAILFLAG bit 18 (FEW_SOURCES).
+min_sources = 20
+# PSF photometry at every detected position (source-extractor + PSFEx model, joint
+# neighbour fit).  A frame where it fails keeps its aperture photometry and gets
+# FAILFLAG bit 20 (PSF_FAILED).
+psf = true
+# Most sources fitted jointly in one PSF stamp (the source included).
+psf_max_neighbors = 30
+# Fewest stars of an empirical aperture correction (APCOR* cards); with fewer, the
+# PSF model's curve of growth is used, and without a model there is none.
+apcor_min_stars = 10
 catalog_format = "mef"
 write_catalog = true
-# Gaia DR3 cone-query source for the optional absolutely-calibrated zero
-# point (robo43.photometry.gaia_zp, enabled via --gaia-zp / abs_calibration):
+# Gaia DR3 absolute zero point (robo43.photometry.gaia_zp): XP synthetic
+# photometry per star when available, else a Gaia G/BP/RP transform.  Needs
+# network access (results are cached); without it the frame gets ZPMETH=none.
+abs_calibration = true
+# Gaia DR3 cone-query source:
 # "vizier" queries VizieR's I/355/gaiadr3 (fast, magnitude-limited
 # server-side); "esa" queries the ESA Gaia archive directly over ADQL. The
 # configured service is tried first and the other is used as a fallback on
@@ -84,11 +107,11 @@ gaia_xp_timeout_s = 300.0
 # the cross-match drives the fit itself; REFMAG/REFMAGERR are still
 # written for every cross-matched source regardless of this cut.
 gaia_zp_refmag_max = 16.0
-# Aperture magnitude (matched by radius against aperture_radii_arcsec) the
-# zero-point fit, MAG_CALIB, and MAG_APER_CAL are derived from; 0 fits on
+# Aperture DIAMETER (one of aperture_diameters_arcsec) whose magnitude the
+# zero-point fit is made on (the zero point then calibrates every magnitude); 0 fits on
 # MAG_AUTO instead. Chosen empirically on T80S R-band data: a fixed aperture
 # avoids MAG_AUTO's Kron-aperture correlation with per-frame FWHM/PSF shape.
-gaia_zp_aperture_arcsec = 4.0
+gaia_zp_aperture_arcsec = 6.0
 # Fit a linear term in Gaia BP-RP colour alongside the zero point, referenced
 # to the fit sample's own median BP-RP. Stars with no BP-RP cross-match are
 # excluded from the fit (not from REFMAG/REFMAGERR).
@@ -115,6 +138,11 @@ theta0_deg = 0.0
 theta_sign = 1
 q_inst = 0.0
 u_inst = 0.0
+# Uncertainties of q_inst, u_inst (fractions) and theta0_deg are unknown unless set:
+# q_inst_err, u_inst_err, theta0_err_deg.
+# Where the values above come from (standard stars, table), recorded in the product.
+qu_ref = ""
+theta0_ref = ""
 detect_threshold_sigma = 5.0
 min_pairs_sparse = 1
 target_radius_px = 150.0
@@ -222,6 +250,7 @@ pool_size = 5
 schema_raw = "raw"
 schema_reduced = "reduced"
 calib_pool_from_db = false
+loader_command = ""
 
 [service]
 settle_seconds = 10.0

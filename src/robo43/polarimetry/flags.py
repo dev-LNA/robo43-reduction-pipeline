@@ -1,12 +1,16 @@
 """Bit flags of the polarimetry products.
 
 The values are written to FITS files and database columns, so they are fixed:
-add new bits at the end and never renumber.
+add new bits at the end and never renumber.  Sequence bits are the polarimetry
+range (24-31) of the contract's ``FAILFLAG``
+(:class:`~robo43.products.failflag.FailFlag`); all eight are taken.
 """
 
 from __future__ import annotations
 
 import enum
+
+from robo43.products.failflag import FailFlag
 
 __all__ = ["SequenceFail", "SourceFlag"]
 
@@ -34,18 +38,18 @@ class SequenceFail(enum.IntFlag):
 
     OK = 0
     #: No significant beam offset was found.
-    NO_OFFSET = 1 << 0
+    NO_OFFSET = FailFlag.NO_OFFSET.value
     #: Fewer beam pairs than required.
-    TOO_FEW_PAIRS = 1 << 1
+    TOO_FEW_PAIRS = FailFlag.TOO_FEW_PAIRS.value
     #: Fewer distinct waveplate positions than required.
-    TOO_FEW_POSITIONS = 1 << 2
+    TOO_FEW_POSITIONS = FailFlag.TOO_FEW_POSITIONS.value
     #: Source detection found nothing on the reference frame.
-    NO_SOURCES = 1 << 3
+    NO_SOURCES = FailFlag.NO_SOURCES.value
     #: The beams could not be measured.
-    PHOTOMETRY_FAILED = 1 << 4
+    PHOTOMETRY_FAILED = FailFlag.PHOTOMETRY_FAILED.value
     #: No source gave a finite Stokes fit.
-    FIT_FAILED = 1 << 5
+    FIT_FAILED = FailFlag.FIT_FAILED.value
     #: The retarder (half-wave or quarter-wave) is not known.
-    UNKNOWN_RETARDER = 1 << 6
+    UNKNOWN_RETARDER = FailFlag.UNKNOWN_RETARDER.value
     #: The position set cannot separate the Stokes parameters well.
-    ILL_CONDITIONED = 1 << 7
+    ILL_CONDITIONED = FailFlag.ILL_CONDITIONED.value

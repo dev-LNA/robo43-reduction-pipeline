@@ -20,9 +20,12 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import logging
 import os
 import tomllib
+import warnings
 from dataclasses import dataclass, field, fields
+from itertools import pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, get_args, get_origin
 
@@ -52,7 +55,14 @@ __all__ = [
     "Settings",
     "TargetSettings",
     "load_settings",
+    "zp_aperture_in_list",
 ]
+
+logger = logging.getLogger(__name__)
+
+#: Pre-contract key of ``[photometry]``: aperture RADII, superseded by
+#: ``aperture_diameters_arcsec``.  Still accepted by every configuration layer.
+_LEGACY_APERTURE_KEY = "aperture_radii_arcsec"
 
 USER_CONFIG_PATH = Path.home() / ".config" / "robo43" / "config.toml"
 
@@ -82,6 +92,12 @@ SCIENCE_SECTIONS: tuple[str, ...] = (
 #: introducing it does not change ``PIPECFG`` of existing products; any other value is hashed.
 HASH_OMIT_IF_DEFAULT: dict[tuple[str, str], Any] = {
     ("calib", "gain_from_header"): True,
+    # [polarimetry] is not in PIPECFG; these are left out of POLCFG the same way.
+    ("polarimetry", "q_inst_err"): None,
+    ("polarimetry", "u_inst_err"): None,
+    ("polarimetry", "theta0_err_deg"): None,
+    ("polarimetry", "qu_ref"): "",
+    ("polarimetry", "theta0_ref"): "",
 }
 
 
@@ -132,13 +148,23 @@ class PhotometrySettings:
     """Detection, the quality-rejection chain, and zero-point calibration."""
 
     instrumental_zp: float = 20.0
-    aperture_radii_arcsec: tuple[float, ...] = (2.0, 3.0, 4.0, 6.0, 8.0)
+    #: Aperture DIAMETERS, arcsec (docs/CONTRACT_lnapgdb.md, ``APERD1..5``).  The legacy
+    #: key ``aperture_radii_arcsec`` is still accepted by :func:`load_settings`
+    #: (converted x2, with a deprecation warning).
+    aperture_diameters_arcsec: tuple[float, ...] = (1.5, 3.0, 4.5, 6.0, 12.0)
     detect_thresh: float = 1.5
     analysis_thresh: float = 1.5
     detect_minarea: int = 5
     detect_filter: str = "tophat_3.0_3x3.conv"
+    #: Detection convolution filter: 0 = SExtractor's 3x3 default.conv; > 0 = a
+    #: Gaussian with FWHM = this fraction of the frame's seeing.
+    detect_kernel_scale: float = 0.0
     deblend_nthresh: int = 32
     deblend_mincont: float = 0.005
+    #: Smallest area (px) a deblended child must reach above its saddle.  Smaller than
+    #: detect_minarea: with 2-pixel sampling of the PSF core a companion 1.5 FWHM away
+    #: rarely shows 5 pixels above the saddle.
+    deblend_minarea: int = 1
     back_size: int = 64
     back_filtersize: int = 3
     seeing_fwhm_arcsec: float = 4.0
@@ -156,12 +182,21 @@ class PhotometrySettings:
     zp_sigma_clip: float = 3.0
     zp_min_stars: int = 10
     zp_rms_max: float = 0.05
-    # Optional Gaia DR3 absolute (external) zero-point calibration -- see
-    # robo43.photometry.gaia_zp. Off by default: it never alters
+    #: Fewer detected sources than this raises FEW_SOURCES (FAILFLAG bit 18).
+    min_sources: int = 20
+    #: PSF photometry (PSFEx model + joint stamp fit) of every detected source.
+    psf: bool = True
+    #: Most sources fitted jointly in one PSF stamp (the source included).
+    psf_max_neighbors: int = 30
+    #: Fewest stars of an empirical aperture correction (:mod:`robo43.photometry.apcor`);
+    #: with fewer, the PSF model's curve of growth is used.
+    apcor_min_stars: int = 10
+    # Gaia DR3 absolute (external) zero-point calibration -- see
+    # robo43.photometry.gaia_zp. On by default: it never alters
     # instrumental_zp or any instrumental column the relative-photometry
     # (exoplanet-detection) path reads, only adds calibrated columns/cards
-    # alongside. Enabled by --gaia-zp on `robo43 photometry`.
-    abs_calibration: bool = False
+    # alongside. Only astrometry-solved frames are calibrated.
+    abs_calibration: bool = True
     gaia_match_radius_arcsec: float = 2.0
     gaia_ruwe_max: float = 1.4
     # Cone-query source ("vizier" or "esa" -- see robo43.photometry.gaia_zp)
@@ -181,13 +216,14 @@ class PhotometrySettings:
     # fit, per-tile offsets, and spatial ZP range; REFMAG/REFMAGERR are
     # still written for every cross-matched source regardless of this cut.
     gaia_zp_refmag_max: float = 16.0
-    # Aperture magnitude the Gaia ZP fit (and MAG_CALIB/MAG_APER_CAL) uses,
-    # matched by radius against aperture_radii_arcsec -- 0 fits on MAG_AUTO
-    # instead (pre-aperture-fit back-compat). Chosen empirically on T80S
-    # R-band data: MAG_AUTO's Kron aperture correlates with per-frame
-    # FWHM/PSF-shape variation, which a fixed aperture avoids -- see
-    # robo43.photometry.gaia_zp.fit_zero_point_model.
-    gaia_zp_aperture_arcsec: float = 4.0
+    # Aperture magnitude the Gaia ZP fit (applied to all calibrated mags) uses:
+    # a DIAMETER out of aperture_diameters_arcsec -- 0 fits on MAG_AUTO
+    # instead. A fixed aperture was chosen empirically on T80S R-band data
+    # (MAG_AUTO's Kron aperture correlates with per-frame FWHM/PSF-shape
+    # variation); 6" is the listed diameter closest to the 8" (4" radius)
+    # used then. When left at its default and absent from the aperture list,
+    # the nearest listed diameter is used.
+    gaia_zp_aperture_arcsec: float = 6.0
     # Fit a linear term in Gaia BP-RP colour alongside the zero point,
     # referenced to the fit sample's own median BP-RP. Stars with no BP-RP
     # cross-match are excluded from the fit (not from REFMAG/REFMAGERR).
@@ -199,6 +235,11 @@ class PhotometrySettings:
     gaia_zp_surface_order: int = 1
     catalog_format: str = "mef"
     write_catalog: bool = True
+
+    @property
+    def aperture_radii_arcsec(self) -> tuple[float, ...]:
+        """The apertures as radii (arcsec): what the measurement code works with."""
+        return tuple(d / 2.0 for d in self.aperture_diameters_arcsec)
 
 
 @dataclass(frozen=True, slots=True)
@@ -236,6 +277,14 @@ class PolarimetrySettings:
     #: Instrumental polarisation (fractions), subtracted from Q and U.
     q_inst: float = 0.0
     u_inst: float = 0.0
+    #: 1-sigma uncertainties of q_inst, u_inst (fractions) and theta0_deg; None = unknown.
+    #: The first two are added in quadrature to the product's ``p_err``.
+    q_inst_err: float | None = None
+    u_inst_err: float | None = None
+    theta0_err_deg: float | None = None
+    #: Where q_inst/u_inst and theta0_deg come from (standards, table); "" = not stated.
+    qu_ref: str = ""
+    theta0_ref: str = ""
     detect_threshold_sigma: float = 5.0
     #: Fewest beam pairs, also the support needed by the sparse-field offset.
     min_pairs_sparse: int = 1
@@ -491,6 +540,9 @@ class DatabaseSettings:
     #: Calibration pooling asks the raw tables which files are science frames and skips
     #: their headers (``robo43 db run`` turns this on).
     calib_pool_from_db: bool = False
+    #: Command ``robo43 db run`` calls once per night manifest, as
+    #: ``<loader_command> <manifest.json>``; empty: only write the manifest.
+    loader_command: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -597,8 +649,12 @@ class Settings:
 
     def polarimetry_config_hash(self) -> str:
         """Short digest of ``[polarimetry]`` plus :meth:`config_hash` (card ``POLCFG``)."""
+        section = dict(self.to_dict()["polarimetry"])
+        for (name, key), default in HASH_OMIT_IF_DEFAULT.items():
+            if name == "polarimetry" and section.get(key) == default:
+                del section[key]
         blob = json.dumps(
-            {"PIPECFG": self.config_hash(), "polarimetry": self.to_dict()["polarimetry"]},
+            {"PIPECFG": self.config_hash(), "polarimetry": section},
             sort_keys=True,
             default=str,
         )
@@ -761,6 +817,58 @@ def _packaged_defaults() -> dict[str, Any]:
     return tomllib.loads(resource.read_text(encoding="utf-8"))
 
 
+def zp_aperture_in_list(ps: PhotometrySettings) -> PhotometrySettings:
+    """``ps`` with ``gaia_zp_aperture_arcsec`` moved to the nearest listed diameter.
+
+    Unchanged when it is 0 (``MAG_AUTO``), already listed, or the list is empty.
+    """
+    zp = ps.gaia_zp_aperture_arcsec
+    diameters = ps.aperture_diameters_arcsec
+    if zp == 0.0 or not diameters or zp in diameters:
+        return ps
+    nearest = min(diameters, key=lambda d: abs(d - zp))
+    logger.warning(
+        "photometry.gaia_zp_aperture_arcsec=%s is not one of the aperture diameters %s; "
+        "using %s",
+        zp, diameters, nearest,
+    )
+    return dataclasses.replace(ps, gaia_zp_aperture_arcsec=nearest)
+
+
+def _translate_legacy_apertures(
+    values: Mapping[str, Any], origin: str
+) -> Mapping[str, Any]:
+    """Rewrite one layer's ``[photometry]`` table from radii to diameters.
+
+    Done per layer so the usual precedence applies.  A ``gaia_zp_aperture_arcsec``
+    set in the same layer was written in radius semantics too and is doubled.
+    """
+    if _LEGACY_APERTURE_KEY not in values:
+        return values
+    if "aperture_diameters_arcsec" in values:
+        msg = (
+            f"{origin}: set photometry.aperture_diameters_arcsec or the legacy "
+            f"photometry.{_LEGACY_APERTURE_KEY}, not both"
+        )
+        raise ConfigError(msg)
+    out = dict(values)
+    radii = _as_sequence(out.pop(_LEGACY_APERTURE_KEY))
+    try:
+        out["aperture_diameters_arcsec"] = [2.0 * float(r) for r in radii]
+        if out.get("gaia_zp_aperture_arcsec") is not None:
+            out["gaia_zp_aperture_arcsec"] = 2.0 * float(out["gaia_zp_aperture_arcsec"])
+    except (TypeError, ValueError) as exc:
+        msg = f"{origin}: cannot interpret photometry.{_LEGACY_APERTURE_KEY} {radii!r}"
+        raise ConfigError(msg) from exc
+    msg = (
+        f"{origin}: photometry.{_LEGACY_APERTURE_KEY} is deprecated; converted to "
+        f"aperture_diameters_arcsec = {out['aperture_diameters_arcsec']}"
+    )
+    warnings.warn(msg, DeprecationWarning, stacklevel=3)
+    logger.warning(msg)
+    return out
+
+
 def _merge(base: dict[str, Any], overlay: Mapping[str, Any], origin: str) -> None:
     """Merge one layer into the accumulating section/key mapping."""
     for section, values in overlay.items():
@@ -771,6 +879,8 @@ def _merge(base: dict[str, Any], overlay: Mapping[str, Any], origin: str) -> Non
         if not isinstance(values, dict):
             msg = f"{origin}: section [{section}] must be a table"
             raise ConfigError(msg)
+        if section == "photometry":
+            values = _translate_legacy_apertures(values, origin)
         allowed = _field_types(_SECTIONS[section])
         for key, value in values.items():
             if key not in allowed:
@@ -799,7 +909,9 @@ def _env_layer(env: Mapping[str, str]) -> dict[str, Any]:
             prefix = f"{section}_"
             if remainder.startswith(prefix):
                 key = remainder[len(prefix) :]
-                if key in _field_types(cls):
+                if key in _field_types(cls) or (section, key) == (
+                    "photometry", _LEGACY_APERTURE_KEY
+                ):
                     layer.setdefault(section, {})[key] = raw_value
                 break
     return layer
@@ -836,13 +948,38 @@ def _validate(settings: Settings) -> None:
     if settings.calib.cold_pixel_box < 3:
         msg = "calib.cold_pixel_box must be >= 3"
         raise ConfigError(msg)
-    gaia_zp_aperture = settings.photometry.gaia_zp_aperture_arcsec
-    gaia_zp_radii = settings.photometry.aperture_radii_arcsec
-    if gaia_zp_aperture != 0.0 and gaia_zp_aperture not in gaia_zp_radii:
+    diameters = settings.photometry.aperture_diameters_arcsec
+    if (
+        not diameters
+        or diameters[0] <= 0
+        or any(b <= a for a, b in pairwise(diameters))
+    ):
         msg = (
-            "photometry.gaia_zp_aperture_arcsec: "
+            "photometry.aperture_diameters_arcsec must be positive and strictly "
+            f"increasing (got {diameters})"
+        )
+        raise ConfigError(msg)
+    if settings.photometry.min_sources < 0:
+        msg = "photometry.min_sources must be >= 0"
+        raise ConfigError(msg)
+    if settings.photometry.deblend_minarea < 1:
+        msg = "photometry.deblend_minarea must be >= 1"
+        raise ConfigError(msg)
+    if settings.photometry.detect_kernel_scale < 0:
+        msg = "photometry.detect_kernel_scale must be >= 0"
+        raise ConfigError(msg)
+    if settings.photometry.psf_max_neighbors < 1:
+        msg = "photometry.psf_max_neighbors must be >= 1"
+        raise ConfigError(msg)
+    if settings.photometry.apcor_min_stars < 2:
+        msg = "photometry.apcor_min_stars must be >= 2"
+        raise ConfigError(msg)
+    gaia_zp_aperture = settings.photometry.gaia_zp_aperture_arcsec
+    if gaia_zp_aperture != 0.0 and gaia_zp_aperture not in diameters:
+        msg = (
+            "photometry.gaia_zp_aperture_arcsec (an aperture DIAMETER): "
             f"{gaia_zp_aperture!r} is not one of "
-            f"{gaia_zp_radii} "
+            f"{diameters} "
             "(use 0 to fit on MAG_AUTO instead)"
         )
         raise ConfigError(msg)
@@ -873,6 +1010,13 @@ def _validate(settings: Settings) -> None:
         ),
         ("polarimetry.detect_threshold_sigma must be > 0", pol.detect_threshold_sigma > 0),
         ("polarimetry.target_radius_px must be > 0", pol.target_radius_px > 0),
+        (
+            "polarimetry.q_inst_err, u_inst_err and theta0_err_deg must be >= 0",
+            all(
+                e is None or e >= 0
+                for e in (pol.q_inst_err, pol.u_inst_err, pol.theta0_err_deg)
+            ),
+        ),
     ):
         if not ok:
             raise ConfigError(where)
@@ -978,6 +1122,10 @@ def load_settings(
             for key, (value, _origin) in merged.get(name, {}).items()
         }
         sections[name] = cls(**kwargs)
+
+    zp_entry = merged.get("photometry", {}).get("gaia_zp_aperture_arcsec")
+    if zp_entry is None or zp_entry[1] == "packaged default":
+        sections["photometry"] = zp_aperture_in_list(sections["photometry"])
 
     settings = Settings(**sections)
     _validate(settings)

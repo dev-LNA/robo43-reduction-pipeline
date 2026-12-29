@@ -81,7 +81,7 @@ def _settings(**photometry_overrides) -> Settings:
         deblend_nthresh=32,
         deblend_mincont=0.005,
         seeing_fwhm_arcsec=2.0,
-        aperture_radii_arcsec=(1.0, 1.5, 2.0),
+        aperture_diameters_arcsec=(2.0, 3.0, 4.0),
         instrumental_zp=25.0,
         edge_margin_px=10,
     )
@@ -191,7 +191,7 @@ def test_alias_columns_are_exact_copies_of_canonical_columns():
 
 def test_aperture_columns_have_one_column_per_configured_radius():
     sci, err, dq = _frame_with_star()
-    settings = _settings(aperture_radii_arcsec=(1.0, 1.5, 2.0, 3.0))
+    settings = _settings(aperture_diameters_arcsec=(2.0, 3.0, 4.0, 6.0))
     result = measure_sources(sci, err, dq, header=_header(), settings=settings, profile=_profile())
     assert result.table["FLUX_APER"].shape == (result.n_sources, 4)
     assert result.table["MAG_APER"].shape == (result.n_sources, 4)

@@ -28,7 +28,7 @@ import numpy as np
 from astropy.io import fits
 
 from robo43.astrometry.solve import solve_frame
-from robo43.astrometry.wcs_header import apply_solution
+from robo43.astrometry.wcs_header import apply_solution, mark_unsolved
 from robo43.cli.common import configure_from_args
 from robo43.cli.registry import Subcommand, register
 from robo43.instruments.profile import resolve_profile
@@ -220,7 +220,62 @@ def _status_row(path: Path) -> dict[str, Any]:
     }
 
 
+def _failure_code(reason: str | None) -> str:
+    """The ``ASTRFAIL`` code of a solver (or stage) error message."""
+    text = (reason or "").lower()
+    if "index_dir" in text or "index files" in text:
+        return "no_index"
+    if "frame_budget_s" in text:
+        return "budget"
+    if "below min_sources" in text:
+        return "too_few_matches"
+    if "exceeds rms_max_arcsec" in text:
+        return "rms_too_high"
+    if text.startswith(("no astrometric match", "no detected star matched")):
+        return "no_match"
+    return "error"
+
+
+def _record_failure(path: Path, reason: str | None) -> None:
+    """Write the failure cards into a product in place; an earlier good solution stays."""
+    try:
+        with fits.open(path) as hdul:
+            if hdul["SCI"].header.get("ASTRSOLV") is True:
+                return
+            mark_unsolved(hdul, _failure_code(reason))
+            write_fits(path, hdul, overwrite=True)
+    except Exception as exc:
+        logger.warning("cannot record the astrometry failure in %s: %s", path, exc)
+
+
 def _process_one(
+    path: Path,
+    *,
+    profile: InstrumentProfile,
+    settings: Settings,
+    in_place: bool,
+    outdir: Path | None,
+    overwrite: bool,
+    force_blind: bool,
+    dry_run: bool,
+) -> dict[str, Any]:
+    """Solve one product; an in-place run also writes a failure into its header."""
+    row = _solve_one(
+        path,
+        profile=profile,
+        settings=settings,
+        in_place=in_place,
+        outdir=outdir,
+        overwrite=overwrite,
+        force_blind=force_blind,
+        dry_run=dry_run,
+    )
+    if in_place and not dry_run and not row["solved"]:
+        _record_failure(path, row["error"])
+    return row
+
+
+def _solve_one(
     path: Path,
     *,
     profile: InstrumentProfile,
@@ -293,6 +348,7 @@ def _process_one(
 
     except Exception as exc:  # never let one frame's error abort the whole batch
         logger.error("astrometry failed for %s: %s", path, exc)
+        row["solved"] = False  # a solution that could not be written is not one
         row["error"] = str(exc)
 
     row["duration_s"] = time.monotonic() - start

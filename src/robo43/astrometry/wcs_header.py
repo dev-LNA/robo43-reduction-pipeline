@@ -14,13 +14,14 @@ from importlib.metadata import PackageNotFoundError, version
 from typing import TYPE_CHECKING, Any
 
 from robo43.exceptions import AstrometryError
+from robo43.products.failflag import ASTROMETRY_BITS, FailFlag
 
 if TYPE_CHECKING:
     from astropy.io import fits
 
     from robo43.astrometry.solve import AstrometrySolution
 
-__all__ = ["MIRRORED_HDU_NAMES", "apply_solution", "astrometry_cards"]
+__all__ = ["MIRRORED_HDU_NAMES", "apply_solution", "astrometry_cards", "mark_unsolved"]
 
 #: HDU names an astrometric solution is written into, in the MEF layout
 #: documented in robo43.products.mef.
@@ -98,10 +99,36 @@ def apply_solution(hdul: fits.HDUList, solution: AstrometrySolution) -> None:
             header[key] = (value, comment)
         for key, value, comment in cards:
             header[key] = (value, comment)
+        header.remove("ASTRFAIL", ignore_missing=True)  # left by an earlier failed attempt
         if "WCSSRC" in header:
             header["WCSSRC"] = ("solved", "WCS from astrometric plate solve")
 
+    primary = hdul[present[0]].header
+    if "FAILFLAG" in primary:
+        primary["FAILFLAG"] = int(primary["FAILFLAG"]) & ~int(ASTROMETRY_BITS)
     hdul[present[0]].header.add_history(
         f"astrometry: solved rung={solution.rung} blind={solution.blind} "
         f'rms={solution.rms_arcsec:.3f}" nmatch={solution.n_matched}/{solution.n_detected}'
     )
+
+
+def mark_unsolved(hdul: fits.HDUList, reason: str) -> None:
+    """Record a failed solve: ``ASTRSOLV = F``, ``ASTRFAIL`` and the ``FAILFLAG`` bit.
+
+    ``reason`` is one of ``no_index``, ``budget``, ``no_match``, ``too_few_matches``,
+    ``rms_too_high`` or ``error``.  The header WCS, if any, is left as it was.
+    """
+    present = [name for name in MIRRORED_HDU_NAMES if name in hdul]
+    if not present:
+        msg = "no SCI/ERR/DQ/WEIGHT HDU found to record the failed solve in"
+        raise AstrometryError(msg)
+    for name in present:
+        header = hdul[name].header
+        header["ASTRSOLV"] = (False, "Astrometric solution found")
+        header["ASTRFAIL"] = (reason, "Reason astrometry failed")
+        if "WCSSRC" not in header and "CTYPE1" in header:
+            header["WCSSRC"] = ("header", "WCS as read from the raw header")
+    primary = hdul[present[0]].header
+    bit = FailFlag.ASTROM_ERROR if reason == "error" else FailFlag.ASTROM_FAILED
+    kept = int(primary.get("FAILFLAG", 0)) & ~int(ASTROMETRY_BITS)
+    primary["FAILFLAG"] = (kept | int(bit), "failure bits, see robo43 manifest")

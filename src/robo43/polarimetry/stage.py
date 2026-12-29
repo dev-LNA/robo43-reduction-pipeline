@@ -10,6 +10,10 @@ their offset is cross-checked against the other sequences of the same night.
 Neither step raises: a failure is recorded as
 :class:`~robo43.polarimetry.flags.SequenceFail` bits in the status row and, where
 possible, in an empty product.
+
+A product is never silently replaced (contract section 1): the previous version
+is kept under ``<night>/superseded/<PRODUUID>/``, and a failed attempt leaves an
+existing good product in place (the status row then has an empty ``uuid``).
 """
 
 from __future__ import annotations
@@ -44,16 +48,22 @@ from robo43.polarimetry.stokes import (
     best_aperture,
     fit_half_wave,
     fit_quarter_wave,
+    linear_sigma_p,
     polarization,
 )
+from robo43.products.catalog import flux_unit_from_bunit
 from robo43.products.dq import DQ
+from robo43.products.failflag import FailFlag
+from robo43.products.versioning import new_uuid, read_uuid, write_versioned
+from robo43.provenance import provenance_cards
 
 if TYPE_CHECKING:
     from robo43.config import Settings
-    from robo43.polarimetry.sequences import Sequence
+    from robo43.polarimetry.sequences import PolFrame, Sequence
 
 __all__ = [
     "STATUS_FIELDNAMES",
+    "InputInfo",
     "Prepared",
     "measure_sequence",
     "prepare_sequence",
@@ -83,6 +93,10 @@ STATUS_FIELDNAMES: tuple[str, ...] = (
     "target_theta",
     "duration_s",
     "polcfg",
+    "instrume",
+    "channel",
+    "retarder",
+    "uuid",  # PRODUUID written by this run; empty when nothing was written
 )
 
 #: Defects that keep a pixel out of detection.  Saturated pixels stay in, so that
@@ -109,6 +123,19 @@ class Detections:
         return np.column_stack([self.x, self.y])
 
 
+@dataclass(frozen=True)
+class InputInfo:
+    """What the product records about one input frame (from its SCI header)."""
+
+    rawfile: str
+    product_uuid: str = ""
+    exptime: float = math.nan
+    unit: str | None = None  #: ``electron`` or ``adu``; None when the header is unreadable
+    instprof: str | None = None
+    instpver: str | None = None
+    telescop: str | None = None
+
+
 @dataclass
 class Prepared:
     """A sequence after detection, and what is already known about its fate."""
@@ -124,6 +151,13 @@ class Prepared:
     reason: str = ""
     exists: bool = False
     duration_s: float = 0.0
+    inputs: list[InputInfo] = field(default_factory=list)  #: one per frame of the sequence
+
+    @property
+    def flux_unit(self) -> str | None:
+        """The one flux unit of the inputs; None when mixed or unknown."""
+        units = {info.unit for info in self.inputs if info.unit}
+        return units.pop() if len(units) == 1 else None
 
     @property
     def binning(self) -> int:
@@ -167,6 +201,27 @@ def _load(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray, fits.Header]:
             dq = np.array(hdul["DQ"].data)
             header = hdul["SCI"].header.copy()
     return sci, err, dq, header
+
+
+def _input_info(frame: PolFrame) -> InputInfo:
+    """Provenance of one input; never raises (the measurement reports unreadable files)."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", fits.verify.VerifyWarning)
+            header = fits.getheader(frame.path, "SCI")
+        exptime = header.get("EXPTIME")
+        return InputInfo(
+            rawfile=str(header.get("RAWFILE") or frame.raw_name),
+            product_uuid=str(header.get("PRODUUID") or ""),
+            exptime=math.nan if exptime is None else float(exptime),
+            unit=flux_unit_from_bunit(header.get("BUNIT")),
+            instprof=header.get("INSTPROF"),
+            instpver=header.get("INSTPVER"),
+            telescop=header.get("TELESCOP"),
+        )
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        logger.warning("cannot read the header of %s: %s", frame.path, exc)
+        return InputInfo(rawfile=frame.raw_name)
 
 
 def detect(sci: np.ndarray, dq: np.ndarray, settings: Settings) -> Detections:
@@ -234,6 +289,13 @@ def prepare_sequence(
         prepared.reason = "product exists (use --clobber)"
         return prepared
     try:
+        prepared.inputs = [_input_info(frame) for frame in sequence.frames]
+        units = sorted({info.unit for info in prepared.inputs if info.unit})
+        if len(units) > 1:
+            prepared.flags |= SequenceFail.PHOTOMETRY_FAILED
+            prepared.reason = f"mixed flux units in the sequence ({', '.join(units)})"
+            prepared.duration_s = time.monotonic() - start
+            return prepared
         for frame in sequence.frames:
             sci, _err, dq, header = _load(frame.path)
             if not prepared.detections:
@@ -339,11 +401,17 @@ def _measure_frames(
     radii: np.ndarray,
     annulus: tuple[float, float],
 ) -> dict[str, np.ndarray]:
-    """Beam fluxes, errors and flags with shape ``(n_frames_used, n_pairs, n_radii)``."""
+    """Beam fluxes, errors and flags with shape ``(n_frames_used, n_pairs, n_radii)``.
+
+    ``sky_lower`` / ``sky_upper`` (per pixel) have shape ``(n_frames_used, n_pairs)``.
+    """
     reference = prepared.detections[prepared.reference]
     lower = reference.xy[[i for i, _ in pairs]]
     upper = reference.xy[[j for _, j in pairs]]
-    names = ("flux_lower", "err_lower", "flux_upper", "err_upper", "flags_lower", "flags_upper")
+    names = (
+        "flux_lower", "err_lower", "flux_upper", "err_upper", "flags_lower", "flags_upper",
+        "sky_lower", "sky_upper",
+    )
     stacks: dict[str, list[np.ndarray]] = {name: [] for name in names}
     box = max(7, int(1.5 * reference.fwhm_px) | 1)
     for index in used:
@@ -372,8 +440,8 @@ def _fit_sources(
     data: dict[str, np.ndarray],
     radii: np.ndarray,
     settings: Settings,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
-    """POLSRC rows, POLAPER rows, and whether the position set is ill-conditioned."""
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], bool]:
+    """POLSRC, POLAPER and POLPOS rows, and whether the position set is ill-conditioned."""
     pol = settings.polarimetry
     sequence = prepared.sequence
     fitter = fit_quarter_wave if sequence.retarder == "quarter" else fit_half_wave
@@ -382,19 +450,30 @@ def _fit_sources(
     reference = prepared.detections[prepared.reference]
     sources: list[dict[str, Any]] = []
     apertures: list[dict[str, Any]] = []
+    positions: list[dict[str, Any]] = []
     ill = False
     for number, (i_low, i_up) in enumerate(pairs, start=1):
         rows: list[dict[str, Any]] = []
+        statistical: list[float] = []  # p_err without the instrumental uncertainties
         for j, radius in enumerate(radii):
             f_e = data[f"flux_{e_beam}"][:, number - 1, j]
             f_o = data[f"flux_{o_beam}"][:, number - 1, j]
             s_e = data[f"err_{e_beam}"][:, number - 1, j]
             s_o = data[f"err_{o_beam}"][:, number - 1, j]
             fit = fitter(psi, f_e, f_o, s_e, s_o)
+            # P and its error follow the corrected vector, not the measured one.
+            q, u = fit.q - pol.q_inst, fit.u - pol.u_inst
+            statistical.append(linear_sigma_p(q, u, fit.sigma_q, fit.sigma_u))
+            sigma_p = linear_sigma_p(
+                q,
+                u,
+                math.hypot(fit.sigma_q, pol.q_inst_err or 0.0),
+                math.hypot(fit.sigma_u, pol.u_inst_err or 0.0),
+            )
             value = polarization(
                 fit.q,
                 fit.u,
-                fit.sigma_p,
+                sigma_p,
                 theta0_deg=pol.theta0_deg,
                 sign=pol.theta_sign,
                 q_inst=pol.q_inst,
@@ -407,13 +486,35 @@ def _fit_sources(
             )
             ill = ill or (fit.ill_conditioned and np.isfinite(fit.q))
             finite = np.isfinite(f_e) & np.isfinite(f_o) & np.isfinite(s_e) & np.isfinite(s_o)
+            positions.extend(
+                {
+                    "id": number,
+                    "aper_px": float(radius),
+                    "frame": frame,
+                    "position": sequence.frames[frame].position,
+                    "psi": sequence.frames[frame].psi_deg,
+                    "flux_e": float(f_e[i]),
+                    "err_e": float(s_e[i]),
+                    "flux_o": float(f_o[i]),
+                    "err_o": float(s_o[i]),
+                    "z": float(fit.z[i]),
+                    "in_k": bool(fit.in_k[i]),
+                    "flags": int(
+                        data["flags_lower"][i, number - 1, j]
+                        | data["flags_upper"][i, number - 1, j]
+                    ),
+                    "sky_e": float(data[f"sky_{e_beam}"][i, number - 1]),
+                    "sky_o": float(data[f"sky_{o_beam}"][i, number - 1]),
+                }
+                for i, frame in enumerate(used)
+            )
             noise = float(np.sqrt(np.sum(s_e[finite] ** 2 + s_o[finite] ** 2)))
             rows.append(
                 {
                     "id": number,
                     "aper_px": float(radius),
-                    "q": fit.q - pol.q_inst,
-                    "u": fit.u - pol.u_inst,
+                    "q": q,
+                    "u": u,
                     "v": fit.v,
                     "sigma_q": fit.sigma_q,
                     "sigma_u": fit.sigma_u,
@@ -437,7 +538,9 @@ def _fit_sources(
         apertures.extend(rows)
         # A fit with few degrees of freedom can have a fortuitously small residual
         # scatter, so the photon noise is a floor when apertures are compared.
-        criterion = np.array([max(r["p_err"], r["sigma_photon"]) for r in rows])
+        criterion = np.array(
+            [max(s, r["sigma_photon"]) for s, r in zip(statistical, rows, strict=True)]
+        )
         clean = np.array([not r["flags"] & _AVOID for r in rows])
         index = best_aperture(np.where(clean, criterion, np.inf))
         if index < 0:
@@ -463,7 +566,7 @@ def _fit_sources(
         for (i, j), row in zip(pairs, sources, strict=True)
     ]
     sources[int(np.argmax(score))]["target"] = True
-    return sources, apertures, bool(ill)
+    return sources, apertures, positions, bool(ill)
 
 
 def _status_row(prepared: Prepared) -> dict[str, Any]:
@@ -477,6 +580,9 @@ def _status_row(prepared: Prepared) -> dict[str, Any]:
         n_frames=len(prepared.sequence.frames),
         positions=",".join(str(p) for p in prepared.sequence.positions),
         reason=prepared.reason,
+        instrume=prepared.sequence.instrument,
+        channel="" if first.channel is None else first.channel,
+        retarder=prepared.sequence.retarder or "",
     )
     return row
 
@@ -511,6 +617,7 @@ def measure_sequence(
     shifts: list[tuple[float, float] | None] = [None] * len(sequence.frames)
     sources: list[dict[str, Any]] = []
     apertures: list[dict[str, Any]] = []
+    positions: list[dict[str, Any]] = []
     stage_bit = SequenceFail.PHOTOMETRY_FAILED
     try:
         if not flags:
@@ -551,7 +658,7 @@ def measure_sequence(
                 )
                 data = _measure_frames(prepared, pairs, shifts, used, radii, annulus)
                 stage_bit = SequenceFail.FIT_FAILED
-                sources, apertures, ill = _fit_sources(
+                sources, apertures, positions, ill = _fit_sources(
                     prepared, pairs, used, data, radii, settings
                 )
                 if not any(np.isfinite(s["p"]) for s in sources):
@@ -586,7 +693,7 @@ def measure_sequence(
             target_theta=target["theta"],
         )
     try:
-        _write(
+        written = _write(
             prepared,
             settings=settings,
             flags=flags,
@@ -597,16 +704,27 @@ def measure_sequence(
             shifts=shifts,
             sources=sources,
             apertures=apertures,
+            positions=positions,
             target_id=target["id"] if target else None,
             clobber=clobber,
         )
     except Exception as exc:
         logger.error("%s: could not write the product: %s", prepared.path, exc)
         row.update(status="failed", reason=f"write failed: {exc}")
-        if not int(flags):
-            row["failflag"] = int(SequenceFail.PHOTOMETRY_FAILED)
+        row["failflag"] = int(flags) | int(FailFlag.WRITE_FAILED)
+    else:
+        row["uuid"] = written
+        if not written:
+            row["reason"] = "; ".join(p for p in (reason, "existing good product kept") if p)
     row["duration_s"] = round(prepared.duration_s + time.monotonic() - start, 2)
     return row
+
+
+def _is_good(path: Path) -> bool:
+    try:
+        return fits.getheader(path, 0).get("STATUS") == "OK"
+    except (OSError, ValueError):
+        return False
 
 
 def _write(
@@ -621,14 +739,32 @@ def _write(
     shifts: list[tuple[float, float] | None],
     sources: list[dict[str, Any]],
     apertures: list[dict[str, Any]],
+    positions: list[dict[str, Any]],
     target_id: int | None,
     clobber: bool,
-) -> None:
+) -> str:
+    """Write the product and return its ``PRODUUID``.
+
+    Returns ``""`` without writing when a failed attempt would replace a good product.
+    """
+    if status == "failed" and clobber and _is_good(prepared.path):
+        logger.warning("%s: failed; the existing good product is kept", prepared.path.name)
+        return ""
     pol = settings.polarimetry
     sequence = prepared.sequence
     first = sequence.frames[0]
     k = [s["k"] for s in sources if np.isfinite(s["k"])]
+    inputs = prepared.inputs or [InputInfo(rawfile=f.raw_name) for f in sequence.frames]
+    context = next((i for i in inputs if i.unit), inputs[0])
+    uid = new_uuid()
     meta = {
+        **{key: value for key, value, _comment in provenance_cards(settings)},
+        "PRODUUID": uid,
+        "PROCSTAT": status,
+        "INSTPROF": context.instprof,
+        "INSTPVER": context.instpver,
+        "TELESCOP": context.telescop,
+        "FLUXUNIT": prepared.flux_unit,
         "INSTRUME": sequence.instrument,
         "NIGHT": first.night,
         "OBJECT": first.object,
@@ -642,12 +778,22 @@ def _write(
         "BEAMSCAT": offset.scatter_px if offset else None,
         "NPAIRS": len(sources),
         "THETA0": pol.theta0_deg,
+        "TH0ERR": pol.theta0_err_deg,
+        "TH0REF": pol.theta0_ref
+        or ("config" if pol.theta0_deg or pol.theta0_err_deg else "default"),
         "POLSIGN": pol.theta_sign,
         "QINST": pol.q_inst,
         "UINST": pol.u_inst,
+        "QINSTERR": pol.q_inst_err,
+        "UINSTERR": pol.u_inst_err,
+        "QUREF": pol.qu_ref
+        or (
+            "config"
+            if any((pol.q_inst, pol.u_inst, pol.q_inst_err, pol.u_inst_err))
+            else "default"
+        ),
         "KMIN": min(k) if k else None,
         "KMAX": max(k) if k else None,
-        "PIPECFG": settings.config_hash(),
         "POLCFG": settings.polarimetry_config_hash(),
         "STATUS": status.upper(),
         "FAILFLAG": int(flags),
@@ -670,16 +816,35 @@ def _write(
             "dy": shift[1] if shift else None,
             "raw_name": frame.raw_name,
             "product_path": str(frame.path),
+            "rawfile": info.rawfile,
+            "product_uuid": info.product_uuid,
+            "exptime": info.exptime,
             "used": bool(sources) and shift is not None,
         }
-        for frame, shift in zip(sequence.frames, shifts, strict=True)
+        for frame, shift, info in zip(sequence.frames, shifts, inputs, strict=True)
     ]
+
+    def write(path: Path, *, overwrite: bool) -> None:
+        write_sequence_product(
+            path,
+            meta=meta,
+            sources=sources or None,
+            apertures=apertures or None,
+            frames=frames,
+            positions=positions or None,
+            overwrite=overwrite,
+        )
+
     prepared.path.parent.mkdir(parents=True, exist_ok=True)
-    write_sequence_product(
-        prepared.path,
-        meta=meta,
-        sources=sources or None,
-        apertures=apertures or None,
-        frames=frames,
-        overwrite=clobber,
-    )
+    if clobber and prepared.path.is_file():
+        old = read_uuid(prepared.path) or new_uuid()
+        meta["PRODSUPR"] = old
+        write_versioned(
+            prepared.path,
+            lambda staged: write(staged, overwrite=True),
+            root=prepared.path.parent.parent,
+            uid=old,
+        )
+    else:
+        write(prepared.path, overwrite=clobber)
+    return uid

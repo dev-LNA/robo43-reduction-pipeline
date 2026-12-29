@@ -56,8 +56,9 @@ def test_empty_failed_product(tmp_path):
         sources=None, apertures=None, frames=None,
     )
     product = read_sequence_product(path)
-    assert product.meta["FAILFLAG"] == 3 and product.meta["STATUS"] == "FAILED"
+    assert product.meta["FAILFLAG"] == 3 << 24 and product.meta["STATUS"] == "FAILED"
     assert len(product.sources) == 0 and "sigma_photon" in product.sources.colnames
+    assert len(product.positions) == 0 and "in_k" in product.positions.colnames
     with pytest.raises(ValueError, match="id"):
         write_sequence_product(
             tmp_path / "g.fits", meta=META, sources=[{"q": 1.0}], apertures=[], frames=[]

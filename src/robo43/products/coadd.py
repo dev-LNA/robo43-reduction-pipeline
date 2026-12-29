@@ -130,6 +130,9 @@ _WCS_KEY = re.compile(
     r"|LONPOLE|LATPOLE|RADESYS|EQUINOX|(A|B|AP|BP)_(ORDER|DMAX|\d+_\d+))$"
 )
 _DROP_KEYS = frozenset({"CHECKSUM", "DATASUM", "BSCALE", "BZERO", "BLANK", "EXTNAME"})
+#: Identity cards of one input product; a coadd must not claim them.
+_DROP_KEYS |= {"RAWFILE", "RAWPATH", "PRODUUID", "PRODSUPR", "PROCSTAT", "FAILFLAG"}
+_DROP_KEYS |= {f"{p}{s}" for p in ("BIAS", "DARK", "FLAT", "MASK") for s in ("UUID", "SHA")}
 
 
 # ---------------------------------------------------------------------------------------------
