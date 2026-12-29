@@ -77,8 +77,8 @@ def test_psf_columns_and_cards(tmp_path):
     with fits.open(cat) as hdul:
         primary, data = hdul[0].header, hdul["CATALOG"].data
         units = dict(zip(data.columns.names, data.columns.units, strict=True))
-        assert (units["FLUX_PSF"], units["FLUXERR_PSF"]) == ("electron", "electron")
-        assert (units["SKY_FIT"], units["SPREAD_PSF"]) == ("electron/pix", "mag")
+        assert (units["FLUX_PSF"], units["FLUXERR_PSF"]) == ("ct", "ct")
+        assert (units["SKY_FIT"], units["SPREAD_PSF"]) == ("ct/pix", "mag")
         index = _by_star(data)
         np.testing.assert_allclose(data["FLUX_PSF"][index], TRUE_FLUX, rtol=0.02)
         np.testing.assert_allclose(
@@ -98,7 +98,7 @@ def test_psf_columns_and_cards(tmp_path):
         table = hdul["CATALOG"]
         assert set(PSF_COLUMNS) <= set(table.columns.names)
         units = dict(zip(table.columns.names, table.columns.units, strict=True))
-        assert (units["FLUX_PSF"], units["SKY_FIT"]) == ("electron", "electron/pix")
+        assert (units["FLUX_PSF"], units["SKY_FIT"]) == ("ct", "ct/pix")
         for key in PSF_CARDS:
             assert key in hdul["SCI"].header
             assert key in table.header

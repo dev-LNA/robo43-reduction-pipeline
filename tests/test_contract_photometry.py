@@ -230,7 +230,7 @@ def test_solved_frame_offline_gets_an_uncalibrated_catalogue(tmp_path):
         assert table.columns.names == CONTRACT_COLUMNS
         units = dict(zip(table.columns.names, table.columns.units, strict=True))
         for name in ("FLUX_AUTO", "FLUXERR_APER_5", "BACKGROUND", "FLUX_MAX"):
-            assert units[name] == "electron"
+            assert units[name] == "ct"
         assert units["RA_deg"] == "deg"
         assert units["DEC_ERR_arcsec"] == "arcsec"
         assert primary["RAWFILE"] == "TOO-1.fits"

@@ -238,6 +238,8 @@ HDU 1 `CATALOG`: FITS binary table, one row per detected source, units in `TUNIT
 electrons collected in the exposure** (not per second); the header carries `FLUXUNIT = 'electron'`
 and `EXPTIME`. A frame left in ADU (FAILFLAG NO_GAIN) says `FLUXUNIT = 'adu'`, uniformly for the
 whole catalogue.
+`TUNITn` of the flux columns is `ct` (`ct/pix` for `SKY_FIT`) for electrons, since FITS has no
+electron unit, and `adu` for ADU; `FLUXUNIT` is authoritative. The polarimetry product follows the same rule.
 
 | column | dtype | unit | notes |
 |---|---|---|---|

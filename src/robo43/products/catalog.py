@@ -50,6 +50,12 @@ __all__ = [
     "write_ldac",
 ]
 
+def flux_tunit(flux_unit: str) -> str:
+    """FITS ``TUNITn`` for flux columns: ``ct`` for electrons (FITS has no electron
+    unit; ``FLUXUNIT`` = ``electron`` says what was counted), ``adu`` for ADU."""
+    return "ct" if flux_unit == "electron" else flux_unit
+
+
 #: CATALOG columns in flux units (their TUNIT follows the frame's ``BUNIT``).
 _FLUX_COLUMNS = frozenset(
     {
@@ -419,9 +425,9 @@ def build_catalog_hdu(
     for index, name in enumerate(table.colnames, start=1):
         unit = CATALOG_COLUMNS[name][1]
         if flux_unit is not None and name in _FLUX_COLUMNS:
-            unit = flux_unit
+            unit = flux_tunit(flux_unit)
         elif flux_unit is not None and name == "SKY_FIT":
-            unit = f"{flux_unit}/pix"
+            unit = f"{flux_tunit(flux_unit)}/pix"
         hdu.header[f"TUNIT{index}"] = unit
     if flux_unit is not None:
         hdu.header["FLUXUNIT"] = (flux_unit, "unit of the flux columns (total per exposure)")
@@ -562,6 +568,7 @@ def contract_catalog_hdu(
     A table without PSF columns (``photometry.psf = false``) gets NaN ones with
     ``FLAGS_PSF`` = 32 and ``NSRC_FIT`` = 0, so the schema is fixed.
     """
+    flux_unit = flux_tunit(flux_unit)
     columns: list[fits.Column] = []
 
     def add(name: str, fmt: str, unit: str, values: np.ndarray) -> None:
