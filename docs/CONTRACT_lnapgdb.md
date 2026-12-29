@@ -1,6 +1,6 @@
 # robo43 → lnapgdb processed-data contract
 
-Version 1.6 (draft for implementation), 2026-12-28; 1.1 adds lnapgdb's review: `RA_deg`/`DEC_deg`,
+Version 1.6.1 (draft for implementation), 2026-12-28; 1.1 adds lnapgdb's review: `RA_deg`/`DEC_deg`,
 uniform flux unit, manifest `source_schema`; 1.2 fixes the PSF columns (per-frame PSF at detected
 positions; per-night forced PSF stays in relphot for now); 1.3 adds `manifests/`, `ORCMB`/`ORREJ`, RAWFILE
 from the raw header's `FILENAME` card; 1.4 makes the calibration invertible from the product alone
@@ -9,7 +9,8 @@ columns `ZPSRC`, `ZPSRC_PSF`, `BP_RP_ZP`; `MAG_AUTO_CAL` is now the calibrated `
 1.5 adds the per-frame aperture correction cards `APCOR1`..`APCOR5`, `APCORE1`..`APCORE5`, `APCORN`,
 `APCORMT` (§4.3, §5a; no column changes); 1.6 delivers the polarimetry product (§5b: table `POLPOS`,
 `FLUXUNIT`, input provenance, identity cards, instrumental-polarisation uncertainties, versioning),
-its manifest entry (§2.3) and the names of `FAILFLAG` bits 24-31 (§3). Decided by the user: robo43 delivers files;
+its manifest entry (§2.3) and the names of `FAILFLAG` bits 24-31 (§3); 1.6.1 states the in-place
+stage rule and that delivered files are final (§6.5, §6.6). Decided by the user: robo43 delivers files;
 lnapgdb loads them and is the only writer of processed, calibration and photometry rows. robo43
 still reads `primary_table` to select frames. One batch = one delivered night (or run), closed by
 its manifest; robo43 calls lnapgdb's loader (working name `load-processed <manifest>`) once,
@@ -29,7 +30,7 @@ Paths in this document are absolute in the delivered files, like `primary_table.
     calib/[cfg_<key>/]master_*.fits, mask.fits, coldpix_*.fits   # masters built or reused
     polarimetry/<object>_<filter>_<first raw stem>_pol.fits      # per-sequence polarimetry (§5b)
     polarimetry_status.csv        # one row per sequence of the last polarimetry run
-    superseded/<PRODUUID>/<file>  # earlier versions replaced by a reprocessing (never deleted)
+    superseded/<PRODUUID>/<file>  # earlier versions replaced by a re-run of reduce (never deleted; §6.5)
     logs/<stage>.log
 ```
 
@@ -429,6 +430,21 @@ A failed attempt never replaces a product whose `STATUS` is `OK` (§1, §2.3).
    in one transaction keyed by `manifest_uuid` (a re-sent manifest is idempotent).
 4. A later reprocessing of the same night writes a new manifest (new `manifest_uuid`) whose
    frames reference new PRODUUIDs and list the replaced ones under `superseded`.
+5. **In-place stages.** Re-running astrometry or photometry on an existing `_proc.fits` (e.g.
+   `db run --stages astrometry`, `--stages photometry`) rewrites that file under the SAME `PRODUUID`
+   with a new `sha256`, and overwrites `<raw stem>_cat.fits` with a new `CATUUID`. No copy goes to
+   `superseded/` (the pixels are unchanged; only WCS/photometry cards and the catalogue change).
+   Only a re-run of `reduce` creates a new `PRODUUID` (with `PRODSUPR` and a `superseded/` copy).
+   `db run` removes `manifest.json` (archived to `manifests/`) before it starts and writes a new one
+   when it ends, so the loader sees the new sha256/CATUUID under a new `manifest_uuid` and should
+   update the product row for that `PRODUUID` and replace its catalogue. A stage run outside
+   `db run` must be followed by `robo43 manifest <night>` before the night is loaded.
+6. **Delivered files are final.** Each manifest's `path` and `sha256` describe a file exactly as
+   it stays on disk. robo43 does not compress delivered products (no `.fz`). Anything that changes
+   a delivered file afterwards (compression, header edits) invalidates its sha256 and requires a
+   new manifest; until `robo43 manifest` supports `.fz` products, delivered products must not be
+   compressed. (Pre-contract nights such as T80S 20261026, compressed by relphot's own scripts,
+   are not deliveries under this contract.)
 
 ## 7. What changes in robo43
 
