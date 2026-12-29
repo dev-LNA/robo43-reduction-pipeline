@@ -1,5 +1,6 @@
 import numpy as np
 import pytest
+from astropy.io import fits
 from astropy.table import Table
 
 import robo43
@@ -63,3 +64,49 @@ def test_empty_failed_product(tmp_path):
         write_sequence_product(
             tmp_path / "g.fits", meta=META, sources=[{"q": 1.0}], apertures=[], frames=[]
         )
+
+
+def _tunits(path, name):
+    """The literal ``TUNITn`` strings of one table, by column name."""
+    with fits.open(path) as hdul:
+        hdu = hdul[name]
+        return {
+            column: hdu.header.get(f"TUNIT{index}")
+            for index, column in enumerate(hdu.columns.names, start=1)
+        }
+
+
+def test_electron_fluxes_are_written_as_ct(tmp_path):
+    path = write_sequence_product(
+        tmp_path / "u_pol.fits", meta={**META, "FLUXUNIT": "electron"},
+        sources=None, apertures=None, frames=None,
+    )
+    for name in ("POLSRC", "POLAPER"):
+        units = _tunits(path, name)
+        assert units["flux_e"] == units["flux_o"] == "ct", name
+    units = _tunits(path, "POLPOS")
+    assert {units[c] for c in ("flux_e", "err_e", "flux_o", "err_o")} == {"ct"}
+    assert units["sky_e"] == units["sky_o"] == "ct/pix"
+
+
+def test_failed_and_successful_products_share_the_source_schema(tmp_path):
+    row = {
+        "id": 1, "q": 0.01, "flux_e": 1.0, "x_lower": 1.0, "r_centre": 12.5, "target": True,
+    }
+    good = write_sequence_product(
+        tmp_path / "g_pol.fits", meta=META, sources=[row], apertures=[], frames=[]
+    )
+    failed = write_sequence_product(
+        tmp_path / "f_pol.fits", meta={**META, "FAILFLAG": SequenceFail.NO_OFFSET},
+        sources=None, apertures=None, frames=None,
+    )
+    schemas = []
+    for path in (good, failed):
+        table = read_sequence_product(path).sources
+        schemas.append(
+            [(c.name, c.dtype.kind, c.dtype.itemsize, c.unit) for c in table.columns.values()]
+        )
+    assert schemas[0] == schemas[1]
+    assert [s[0] for s in schemas[1][-2:]] == ["r_centre", "target"]
+    sources = read_sequence_product(good).sources
+    assert sources["r_centre"][0] == 12.5 and bool(sources["target"][0])

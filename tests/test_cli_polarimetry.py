@@ -125,7 +125,8 @@ def test_recovers_injected_polarisation_and_checks_sparse_field(tmp_path):
 
     assert main(["polarimetry", "--np", "2", "--outdir", str(outdir), str(night)]) == 0
 
-    rows = _status(outdir)
+    rows = _status(outdir / "20260628")
+    assert not (outdir / "polarimetry_status.csv").exists()
     rich, sparse = rows["HD 1"], rows["HD 2"]
     assert rich["status"] == sparse["status"] == "ok", (rich, sparse)
     assert rich["offset_method"] == "field" and int(rich["n_pairs"]) == 5
@@ -156,7 +157,7 @@ def test_recovers_injected_polarisation_and_checks_sparse_field(tmp_path):
 
     # A second run leaves the products alone unless --clobber is given.
     assert main(["polarimetry", "--outdir", str(outdir), str(night)]) == 0
-    again = _status(outdir)["HD 1"]
+    again = _status(outdir / "20260628")["HD 1"]
     assert again["status"] == "exists" and again["polcfg"] == polcfg
 
     changed = ["--set", "polarimetry.theta0_deg=12.5", "--clobber"]

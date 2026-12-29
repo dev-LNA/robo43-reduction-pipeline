@@ -53,6 +53,7 @@ from robo43.products.coadd import (
     coadd_frames,
     output_name,
     plan_groups,
+    profile_rms_max,
     read_frame_info,
     rms_limit,
 )
@@ -149,7 +150,7 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
         default=None,
         dest="astrom_rms_max",
         help="astrometric RMS limit, arcsec (default: coadd.astrom_rms_max_arcsec, "
-        "else astrometry.rms_max_arcsec)",
+        "else astrometry.rms_max_arcsec or the instrument profile's)",
     )
     parser.add_argument(
         "--clip-floor",
@@ -388,7 +389,6 @@ def _write_status(outdir: Path, rows: list[dict[str, Any]]) -> None:
 def _run(args: argparse.Namespace) -> int:
     settings = configure_from_args(args)
     settings = _settings_with_overrides(settings, args)
-    rms_max = rms_limit(settings)
 
     paths = list(iter_fits_files(args.inputs, patterns=["*_proc.fits"], recursive=False))
     if not paths:
@@ -404,6 +404,9 @@ def _run(args: argparse.Namespace) -> int:
         except Exception as exc:
             logger.error("cannot read the header of %s: %s", path, exc)
             unreadable.append((path, f"unreadable: {exc}"))
+    rms_max = rms_limit(
+        settings, profile_rms_max(infos[0].path, args.instrument) if infos else None
+    )
     plans = plan_groups(
         infos,
         settings,

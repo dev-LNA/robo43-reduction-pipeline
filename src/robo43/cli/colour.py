@@ -24,7 +24,7 @@ from robo43.cli.common import configure_from_args
 from robo43.cli.registry import Subcommand, register
 from robo43.exceptions import ProductError
 from robo43.io.fits_io import iter_fits_files, read_header
-from robo43.products.coadd import rms_limit
+from robo43.products.coadd import profile_rms_max, rms_limit
 from robo43.products.colour import (
     CHANNELS,
     make_colour,
@@ -183,13 +183,13 @@ def _channel_files(tokens: list[str]) -> list[Path]:
 def _run(args: argparse.Namespace) -> int:
     settings = configure_from_args(args)
     settings = _settings_with_overrides(settings, args)
-    rms_max = rms_limit(settings)
 
     files = {name: _channel_files(getattr(args, f"chan_{name.lower()}")) for name in CHANNELS}
     for name, paths in files.items():
         if not paths:
             logger.error("no FITS files found for channel %s", name)
             return 2
+    rms_max = rms_limit(settings, profile_rms_max(files["G"][0], args.instrument))
     outdir = Path(args.outdir) if args.outdir else files["G"][0].parent
     try:
         specs = {

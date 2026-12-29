@@ -152,6 +152,10 @@ elevation_m = 2187
 [instrument.astrometry]
 index_scales = "derive"
 search_radius_deg = 0.5
+# Residual-RMS gate. Real T80S frames solve with 0.35-0.45" residuals, above the
+# packaged astrometry.rms_max_arcsec = 0.3. A value set by the user (config file,
+# environment, --set, --rms-max) wins over this one.
+rms_max_arcsec = 0.6
 
 [instrument.calib]
 # Calibration frames are pooled from the sibling night directories on BOTH

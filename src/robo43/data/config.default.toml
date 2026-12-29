@@ -23,6 +23,8 @@ solve_timeout_s = 120.0
 frame_budget_s = 300.0
 max_sources = 150
 min_sources = 20
+# An instrument profile may set its own limit ([instrument.astrometry] rms_max_arcsec,
+# t80s: 0.6); it applies only while this key is left at the value here.
 rms_max_arcsec = 0.3
 refine_with_gaia = true
 sip_order = 3

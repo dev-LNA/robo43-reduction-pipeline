@@ -254,6 +254,10 @@ class InstrumentProfile:
     # default) for every camera whose GAIN card is only a setting index.
     gain_keyword: str | None = None
     read_noise_keyword: str | None = None
+    # Astrometric residual-RMS limit for this instrument (``[instrument.astrometry]
+    # rms_max_arcsec``).  It replaces the built-in default of astrometry.rms_max_arcsec
+    # only; a user-set value wins (see Settings.astrometry_for).
+    rms_max_arcsec: float | None = None
 
     def canonical_filter(self, raw: str | None) -> str | None:
         """Map a raw ``FILTER`` header value onto its canonical name."""
@@ -681,6 +685,10 @@ def _profile_from_toml_dict(
     else:
         index_scales = tuple(int(v) for v in raw_index_scales)
     search_radius_deg = float(raw_astrometry.get("search_radius_deg", 0.5))
+    rms_max_arcsec = _float_or_none(raw_astrometry, "rms_max_arcsec", path_for_errors)
+    if rms_max_arcsec is not None and not rms_max_arcsec > 0:
+        msg = f"{path_for_errors}: rms_max_arcsec must be > 0, got {rms_max_arcsec!r}"
+        raise ConfigError(msg)
 
     return InstrumentProfile(
         name=name,
@@ -712,6 +720,7 @@ def _profile_from_toml_dict(
         readout_mode_keywords=tuple(raw_mode_keywords),
         gain_keyword=header_keywords["gain_keyword"],
         read_noise_keyword=header_keywords["read_noise_keyword"],
+        rms_max_arcsec=rms_max_arcsec,
     )
 
 

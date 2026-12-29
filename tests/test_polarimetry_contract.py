@@ -308,6 +308,32 @@ def test_manifest_lists_sequences_failures_and_versions(tmp_path, monkeypatch):
     assert (entry["instrume"], entry["retarder"], entry["n_frames"]) == ("cam1", "half", 8)
 
 
+def test_outroot_run_reports_failed_attempts_in_the_night_manifest(tmp_path, monkeypatch):
+    inputs, outroot = tmp_path / "in", tmp_path / "out"
+    _sequence(inputs)
+    later = datetime(2026, 6, 29, 22, tzinfo=UTC)
+    for position in range(8):
+        path = inputs / f"20260629_CAM1_{position:06d}_proc.fits"
+        when = later + timedelta(seconds=20 * position)
+        _write_frame(path, position, position, FIELD, obj="HD 2", when=when)
+    arguments = ["polarimetry", "--np", "1", "--outdir", str(outroot), str(inputs)]
+    assert main(arguments) == 0
+
+    # one status table per night, next to that night's products
+    first, second = outroot / "20260628", outroot / "20260629"
+    assert list(_status(first)) == ["HD 1"] and list(_status(second)) == ["HD 2"]
+    assert not (outroot / "polarimetry_status.csv").exists()
+    uid = _status(first)["HD 1"]["uuid"]
+
+    def broken(*_args, **_kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(stage, "measure_beams", broken)
+    assert main([*arguments, "--clobber"]) == 0
+    (entry,) = _manifest(first)["sequences"]
+    assert (entry["uuid"], entry["current_uuid"], entry["status"]) == (None, uid, "failed")
+
+
 def test_unwritable_sequence_is_still_listed(tmp_path, monkeypatch):
     night = tmp_path / "20260628"
     _sequence(night)

@@ -26,6 +26,7 @@ from astropy.table import Column, Table
 import robo43
 from robo43.io.fits_io import write_fits
 from robo43.polarimetry.flags import SequenceFail
+from robo43.products.catalog import flux_tunit
 
 __all__ = [
     "APERTURE_COLUMNS",
@@ -37,6 +38,10 @@ __all__ = [
     "write_sequence_product",
 ]
 
+#: ``TUNIT`` of electron fluxes, total and per pixel, as in the catalogues.
+_CT = flux_tunit("electron")
+_CT_PIX = f"{_CT}/pix"
+
 _STOKES = (
     ("q", "f8", None), ("u", "f8", None), ("v", "f8", None),
     ("sigma_q", "f8", None), ("sigma_u", "f8", None), ("sigma_v", "f8", None),
@@ -44,7 +49,7 @@ _STOKES = (
     ("theta", "f8", "deg"), ("theta_err", "f8", "deg"),
     ("k", "f8", None), ("n_pos", "i4", None),
     ("sigma_fit", "f8", None), ("sigma_photon", "f8", None), ("sigma_z_photon", "f8", None),
-    ("flux_e", "f8", "count"), ("flux_o", "f8", "count"),  # electrons; FITS has no unit for them
+    ("flux_e", "f8", _CT), ("flux_o", "f8", _CT),  # electrons; FITS has no unit for them
     ("snr", "f8", None), ("flags", "i4", None),
 )
 
@@ -56,6 +61,7 @@ SOURCE_COLUMNS = (
     ("ra", "f8", "deg"), ("dec", "f8", "deg"),
     ("aper_px", "f8", "pix"),
     *_STOKES,
+    ("r_centre", "f8", None), ("target", "bool", None),
 )
 APERTURE_COLUMNS = (("id", "i4", None), ("aper_px", "f8", "pix"), *_STOKES)
 FRAME_COLUMNS = (
@@ -77,12 +83,12 @@ POSITION_COLUMNS = (
     ("frame", "i4", None),
     ("position", "i4", None),
     ("psi", "f8", "deg"),
-    ("flux_e", "f8", "count"), ("err_e", "f8", "count"),
-    ("flux_o", "f8", "count"), ("err_o", "f8", "count"),
+    ("flux_e", "f8", _CT), ("err_e", "f8", _CT),
+    ("flux_o", "f8", _CT), ("err_o", "f8", _CT),
     ("z", "f8", None),
     ("in_k", "bool", None),
     ("flags", "i4", None),
-    ("sky_e", "f4", "count/pix"), ("sky_o", "f4", "count/pix"),
+    ("sky_e", "f4", _CT_PIX), ("sky_o", "f4", _CT_PIX),
 )
 
 _HEADER_KEYS = (
@@ -92,7 +98,7 @@ _HEADER_KEYS = (
 )
 
 #: Count units of the schemas and what they become for inputs left in ADU.
-_ADU_UNITS = {"count": "adu", "count/pix": "adu/pix"}
+_ADU_UNITS = {_CT: "adu", _CT_PIX: "adu/pix"}
 
 
 @dataclass
@@ -222,6 +228,12 @@ def write_sequence_product(
     ):
         hdu = fits.table_to_hdu(_table(data, schema, name, meta.get("FLUXUNIT")))
         hdu.name = name
+        if meta.get("FLUXUNIT") != "adu":
+            # astropy spells the unit "count"; the contract and the catalogues write "ct".
+            # Set on the column: a header-only TUNIT is overwritten when the file is written.
+            for column, _, unit in schema:
+                if unit in (_CT, _CT_PIX):
+                    hdu.columns.change_unit(column, unit)
         hdus.append(hdu)
     return write_fits(path, hdus, overwrite=overwrite)
 

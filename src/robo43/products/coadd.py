@@ -62,6 +62,7 @@ from scipy import ndimage
 from robo43.calib.combine import row_block_size
 from robo43.exceptions import ProductError
 from robo43.instruments.keywords import DEFAULT_KEYWORD_ALIASES
+from robo43.instruments.profile import resolve_profile
 from robo43.io.fits_io import read_header, write_fits
 from robo43.products.dq import DQ, DQ_DTYPE, FATAL_FLAGS
 from robo43.products.mef import ReducedProduct, coadd_cards
@@ -234,11 +235,25 @@ def read_frame_info(path: str | Path, settings: Settings) -> FrameInfo:
     )
 
 
-def rms_limit(settings: Settings) -> float:
+def profile_rms_max(path: str | Path, instrument: str | None = None) -> float | None:
+    """``rms_max_arcsec`` of the instrument profile named ``instrument``, else of the one matching
+    the header of ``path`` (as ``robo43 astrometry`` resolves it); ``None`` when neither works."""
+    try:
+        if instrument:
+            return resolve_profile(name=instrument).rms_max_arcsec
+        return resolve_profile(header=read_header(path, profile=None)).rms_max_arcsec
+    except Exception as exc:
+        logger.warning("no instrument profile for %s: %s", path, exc)
+        return None
+
+
+def rms_limit(settings: Settings, profile_rms_max_arcsec: float | None = None) -> float:
     """The astrometric RMS limit (arcsec): ``coadd.astrom_rms_max_arcsec``, else the astrometry
-    stage's own ``astrometry.rms_max_arcsec``."""
+    stage's own ``astrometry.rms_max_arcsec`` (see :meth:`Settings.astrometry_for`)."""
     explicit = settings.coadd.astrom_rms_max_arcsec
-    return float(explicit if explicit is not None else settings.astrometry.rms_max_arcsec)
+    if explicit is not None:
+        return float(explicit)
+    return float(settings.astrometry_for(profile_rms_max_arcsec).rms_max_arcsec)
 
 
 def select_frames(

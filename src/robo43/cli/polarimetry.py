@@ -4,7 +4,8 @@ Reads the headers of reduced ``_proc.fits`` products, keeps the science frames
 taken through a waveplate (Cam1 + IAGPOL or SPARC4), groups them into sequences
 and writes one product per sequence under
 ``<outdir>/<night>/polarimetry/`` (``<outdir>/polarimetry/`` when ``--outdir`` is
-the night directory), plus ``<outdir>/polarimetry_status.csv``.  A product that is
+the night directory), plus ``polarimetry_status.csv`` in each night directory (next
+to its ``polarimetry/``), where ``robo43 manifest`` reads it.  A product that is
 replaced (``--clobber``) is kept under ``<night>/superseded/``.  The inputs are
 never modified.  The measurement itself is in :mod:`robo43.polarimetry.stage`.
 """
@@ -177,17 +178,23 @@ def _run(args: argparse.Namespace) -> int:
     )
     rows = _map(measure, [(p,) for p in prepared], nprocs, settings)
 
-    csv_path = outdir / STATUS_CSV_NAME
+    # One status CSV per night directory (the parent of its polarimetry/), which is where
+    # the manifest builder looks; with no sequence at all, an empty one in outdir.
+    by_night: dict[Path, list[dict[str, Any]]] = {}
+    for row in rows:
+        by_night.setdefault(Path(row["product"]).parent.parent, []).append(row)
     try:
-        outdir.mkdir(parents=True, exist_ok=True)
-        with csv_path.open("w", newline="") as handle:
-            writer = csv.DictWriter(handle, fieldnames=STATUS_FIELDNAMES)
-            writer.writeheader()
-            writer.writerows(rows)
+        for night_dir, night_rows in (by_night or {outdir: []}).items():
+            night_dir.mkdir(parents=True, exist_ok=True)
+            csv_path = night_dir / STATUS_CSV_NAME
+            with csv_path.open("w", newline="") as handle:
+                writer = csv.DictWriter(handle, fieldnames=STATUS_FIELDNAMES)
+                writer.writeheader()
+                writer.writerows(night_rows)
+            logger.info("wrote status CSV: %s", csv_path)
     except OSError as exc:
         logger.error("failed to write status CSV: %s", exc)
         return 2
-    logger.info("wrote status CSV: %s", csv_path)
     failed = sum(1 for row in rows if row["status"] == "failed")
     logger.info("polarimetry complete: %d sequence(s), %d failed", len(rows), failed)
     log_peak_rss_summary("polarimetry")

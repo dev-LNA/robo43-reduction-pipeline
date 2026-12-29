@@ -621,9 +621,31 @@ class Settings:
     service: ServiceSettings = field(default_factory=ServiceSettings)
     targets: TargetSettings = field(default_factory=TargetSettings)
     runtime: RuntimeSettings = field(default_factory=RuntimeSettings)
+    #: Dotted keys a user set (configuration file, environment, command line), as opposed to the
+    #: packaged defaults.  Bookkeeping for :meth:`astrometry_for`: not a setting, not in
+    #: :meth:`to_dict` or any hash.
+    explicit: tuple[str, ...] = field(default=(), compare=False, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
-        return _as_plain(dataclasses.asdict(self))
+        out = _as_plain(dataclasses.asdict(self))
+        del out["explicit"]
+        return out
+
+    def astrometry_for(self, profile_rms_max_arcsec: float | None) -> AstrometrySettings:
+        """``astrometry`` with the instrument profile's ``rms_max_arcsec`` over the default.
+
+        A value the user set (configuration file, environment, ``--set``, ``--rms-max``), or
+        any non-default value, wins over the profile.  ``config_hash`` (``PIPECFG``) does not
+        see the profile's value.
+        """
+        astrometry = self.astrometry
+        if (
+            profile_rms_max_arcsec is None
+            or "astrometry.rms_max_arcsec" in self.explicit
+            or astrometry.rms_max_arcsec != AstrometrySettings().rms_max_arcsec
+        ):
+            return astrometry
+        return dataclasses.replace(astrometry, rms_max_arcsec=profile_rms_max_arcsec)
 
     def config_hash(self) -> str:
         """Stable short digest of the science-relevant configuration.
@@ -1127,7 +1149,13 @@ def load_settings(
     if zp_entry is None or zp_entry[1] == "packaged default":
         sections["photometry"] = zp_aperture_in_list(sections["photometry"])
 
-    settings = Settings(**sections)
+    explicit = tuple(
+        f"{section}.{key}"
+        for section, values in merged.items()
+        for key, (_value, origin) in values.items()
+        if origin != "packaged default"
+    )
+    settings = Settings(**sections, explicit=explicit)
     _validate(settings)
     return settings
 

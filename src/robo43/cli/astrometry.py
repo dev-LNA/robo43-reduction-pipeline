@@ -115,6 +115,7 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
 
 def _settings_with_overrides(settings: Settings, args: argparse.Namespace) -> Settings:
     overrides: dict[str, Any] = {}
+    explicit = settings.explicit
     if args.index_dir is not None:
         overrides["index_dir"] = Path(args.index_dir)
     if args.scales is not None:
@@ -123,11 +124,13 @@ def _settings_with_overrides(settings: Settings, args: argparse.Namespace) -> Se
         overrides["max_sources"] = args.max_sources
     if args.rms_max is not None:
         overrides["rms_max_arcsec"] = args.rms_max
+        explicit = (*explicit, "astrometry.rms_max_arcsec")
     if args.sip_order is not None:
         overrides["sip_order"] = args.sip_order
     if not overrides:
         return settings
-    return settings.replace(astrometry=dataclasses.replace(settings.astrometry, **overrides))
+    astrometry = dataclasses.replace(settings.astrometry, **overrides)
+    return settings.replace(astrometry=astrometry, explicit=explicit)
 
 
 def _radec_from_header(
@@ -312,7 +315,7 @@ def _solve_one(
                 dec_deg=dec_deg,
                 pixel_scale_arcsec=pixel_scale_arcsec,
                 seeing_fwhm_arcsec=settings.photometry.seeing_fwhm_arcsec,
-                settings=settings.astrometry,
+                settings=settings.astrometry_for(profile.rms_max_arcsec),
                 profile_index_scales=profile.index_scales,
                 force_blind=force_blind,
             )
