@@ -15,6 +15,7 @@ import csv
 import logging
 import multiprocessing
 from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -46,19 +47,22 @@ from robo43.cli.common import configure_from_args
 from robo43.cli.registry import Subcommand, register
 from robo43.exceptions import ConfigError
 from robo43.instruments.profile import resolve_profile
-from robo43.io.fits_io import iter_fits_files, read_header
+from robo43.io.fits_io import iter_fits_files, raw_file_name, read_header
 from robo43.io.headers import read_meta
 from robo43.io.validate import OverrideSet
 from robo43.logging_setup import log_listener, worker_log_config
 from robo43.memory import STAGE_BYTES_PER_PIXEL, log_peak_rss_summary, release_memory, safe_worker_count
+from robo43.products.failflag import FailFlag
+from robo43.products.versioning import archive_catalog, new_uuid, read_uuid, write_versioned
 from robo43.reduce.changelog import append_change_log
-from robo43.reduce.frame import reduce_frame
+from robo43.reduce.frame import ReductionStatus, reduce_frame
 
 if TYPE_CHECKING:
     from robo43.calib.overscan import OverscanGeometry
     from robo43.config import Settings
     from robo43.instruments.profile import InstrumentProfile
     from robo43.io.meta import FrameMeta
+    from robo43.products.mef import ReducedProduct
 
 
 __all__ = ["SUBCOMMAND"]
@@ -233,6 +237,80 @@ def proc_filename(raw_path: str | Path) -> str:
             break
     return f"{name}_proc.fits"
 
+
+def _failure_row(path: str | Path, flags: FailFlag, error: str) -> dict[str, Any]:
+    """The status row of a frame that has no product from this run."""
+    return ReductionStatus(
+        path=Path(path),
+        raw_name=Path(path).name,
+        rawfile=raw_file_name(path),
+        proc_code=4,
+        proc_status="FAILED",
+        steps_applied=(),
+        steps_skipped=(),
+        error=error,
+        failflag=int(flags),
+    ).as_row()
+
+
+@dataclass(slots=True)
+class _RunLedger:
+    """Gives every requested frame one row of ``proc_status.csv``, however the run ends."""
+
+    outdir: Path | None = None
+    dry_run: bool = False
+    #: Rows of frames that never reach reduction (unreadable header, ``VALID = False``).
+    early: list[dict[str, Any]] = field(default_factory=list)
+    #: Science frames to reduce; one without a row in ``rows`` gets ``flag`` and ``error``.
+    pending: list[Path] = field(default_factory=list)
+    rows: list[dict[str, Any]] = field(default_factory=list)
+    flag: FailFlag = FailFlag.CALIB_SETUP_FAILED
+    error: str = "calibration setup failed (see the reduce log)"
+    written: bool = False
+
+    def write(self) -> bool:
+        """Write the status CSV (nothing in a dry run or without rows); False on failure."""
+        self.written = True
+        done = {row["path"] for row in self.rows}
+        rows = self.early + self.rows + [
+            _failure_row(p, self.flag, self.error) for p in self.pending if str(p) not in done
+        ]
+        if self.dry_run or self.outdir is None or not rows:
+            return True
+        csv_path = self.outdir / "proc_status.csv"
+        try:
+            self.outdir.mkdir(parents=True, exist_ok=True)
+            with csv_path.open("w", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=rows[0].keys())
+                writer.writeheader()
+                writer.writerows(rows)
+            logger.info("wrote status CSV: %s", csv_path)
+        except Exception as exc:
+            logger.error("failed to write status CSV: %s", exc)
+            return False
+        return True
+
+
+def _write_product(
+    product: ReducedProduct, path: Path, outdir: Path, *, clobber: bool
+) -> str | None:
+    """Write ``product``; return the ``PRODUUID`` it supersedes (None for a first version).
+
+    A replaced product (and its catalogue) is kept under ``superseded/``, and only once the
+    new file is complete.
+    """
+    if not (clobber and path.is_file()):
+        product.write(path, overwrite=clobber)
+        return None
+    old = read_uuid(path) or new_uuid()
+    product.header["PRODSUPR"] = (old, "replaced PRODUUID")
+    write_versioned(
+        path, lambda staged: product.write(staged, overwrite=True), root=outdir, uid=old
+    )
+    archive_catalog(path, outdir)
+    return old
+
+
 def reduce_frame_worker(sci_meta: FrameMeta) -> tuple[dict[str, Any], int]:
     """Reduce one science frame, using the module-level globals set by
     ``_init_science_worker`` (pooled run) or directly by ``_run`` (serial
@@ -270,13 +348,17 @@ def reduce_frame_worker(sci_meta: FrameMeta) -> tuple[dict[str, Any], int]:
 
         # Write product
         try:
-            product.write(proc_path, overwrite=settings.runtime.clobber)
+            status.supersedes = _write_product(
+                product, proc_path, outdir_path, clobber=settings.runtime.clobber
+            )
             status.product_path = proc_path
+            status.produuid = product.header.get("PRODUUID")
         except Exception as exc:
             logger.error("failed to write %s: %s", proc_path, exc)
             status.proc_code = 4
             status.proc_status = "FAILED"
             status.error = str(exc)
+            status.failflag |= int(FailFlag.WRITE_FAILED)
 
         # Append this frame's entry to the per-frame change log. Never
         # allowed to fail the reduction: append_change_log catches its
@@ -300,22 +382,8 @@ def reduce_frame_worker(sci_meta: FrameMeta) -> tuple[dict[str, Any], int]:
 
     except Exception as exc:
         logger.error("failed to reduce %s: %s", sci_meta.path, exc)
-        row = {
-            "path": str(sci_meta.path),
-            "raw_name": sci_meta.path.name,
-            "proc_code": 4,
-            "proc_status": "FAILED",
-            "steps_applied": "",
-            "steps_skipped": "",
-            "error": str(exc),
-            "product_path": None,
-            "wcs_solved": False,
-            "astrom_rms_arcsec": None,
-            "fwhm_arcsec": None,
-            "zeropoint": None,
-            "is_photometric": None,
-            "duration_s": None,
-        }
+        flag = FailFlag(getattr(exc, "robo43_failflag", FailFlag.REDUCTION_EXCEPTION))
+        row = _failure_row(sci_meta.path, flag, str(exc))
         return row, 4
 
 
@@ -351,7 +419,30 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _first_readable_header(paths: list[Path]) -> Any:
+    """The header of the first input that has a readable one, else None."""
+    for path in paths:
+        try:
+            return read_header(path, profile=None)
+        except Exception as exc:
+            logger.warning("cannot read the header of %s: %s", path, exc)
+    return None
+
+
 def _run(args: argparse.Namespace) -> int:
+    ledger = _RunLedger()
+    try:
+        code = _reduce(args, ledger)
+    except Exception as exc:
+        ledger.error = f"{ledger.error}: {exc}"
+        ledger.write()
+        raise
+    if code != 0 and not ledger.written:
+        ledger.write()
+    return code
+
+
+def _reduce(args: argparse.Namespace, ledger: _RunLedger) -> int:
     settings = configure_from_args(args)
 
     # Resolve directories
@@ -362,6 +453,8 @@ def _run(args: argparse.Namespace) -> int:
     outdir_path = Path(args.outdir) if args.outdir else (
         Path(settings.paths.resolved_outdir()) if settings.paths else first_input.parent
     )
+    ledger.outdir = outdir_path
+    ledger.dry_run = args.dry_run
 
     # Multi-night calibration fallback (T80S): only active when the input
     # is a single night directory named YYYYMMDD.
@@ -390,7 +483,14 @@ def _run(args: argparse.Namespace) -> int:
                 args.instrument,
             )
         else:
-            first_file_header = read_header(all_paths[0], profile=None)
+            first_file_header = _first_readable_header(all_paths)
+            if first_file_header is None:
+                logger.error("no input header can be read")
+                ledger.early.extend(
+                    _failure_row(p, FailFlag.HEADER_UNREADABLE, "the header cannot be read")
+                    for p in all_paths
+                )
+                return 2
             profile = resolve_profile(header=first_file_header)
             logger.info(
                 "instrument profile '%s' resolved from data header", profile.name
@@ -415,8 +515,20 @@ def _run(args: argparse.Namespace) -> int:
             metas.append(meta)
         except Exception as exc:
             logger.warning("failed to read metadata for %s: %s", path, exc)
+            ledger.early.append(_failure_row(path, FailFlag.HEADER_UNREADABLE, str(exc)))
 
     logger.info("successfully read %d frame metadata", len(metas))
+
+    # Every requested science frame ends up in proc_status.csv.
+    for meta in select_frames(metas, "science"):
+        if args.filter and meta.filter not in args.filter:
+            continue
+        if meta.is_valid:
+            ledger.pending.append(meta.path)
+        else:
+            ledger.early.append(
+                _failure_row(meta.path, FailFlag.INVALID_INPUT, "header VALID = False")
+            )
 
     # Summarize frame types
     frame_type_counts: dict[str, int] = {}
@@ -756,6 +868,7 @@ def _run(args: argparse.Namespace) -> int:
         metas = enforce_single_bias_mode(metas)
     except ConfigError as exc:
         logger.error("%s", exc)
+        ledger.error = str(exc)
         return 2
 
     # Overscan detection
@@ -777,6 +890,7 @@ def _run(args: argparse.Namespace) -> int:
             )
         except Exception as exc:
             logger.error("failed to detect overscan: %s", exc)
+            ledger.error = f"failed to detect overscan: {exc}"
             return 2
     else:
         logger.info("overscan detection disabled via --no-overscan")
@@ -890,6 +1004,7 @@ def _run(args: argparse.Namespace) -> int:
         outdir_path.mkdir(parents=True, exist_ok=True)
     except Exception as exc:
         logger.error("failed to create directories: %s", exc)
+        ledger.error = f"failed to create directories: {exc}"
         return 2
 
     # Gain measurement (runtime photon-transfer from this night's own flats
@@ -952,6 +1067,7 @@ def _run(args: argparse.Namespace) -> int:
                     )
                 except Exception as exc:
                     logger.error("failed to build master_bias: %s", exc)
+                    ledger.error = f"failed to build master_bias: {exc}"
                     return 2
         else:
             logger.info("building master_bias from %d frames", len(bias_metas))
@@ -968,6 +1084,7 @@ def _run(args: argparse.Namespace) -> int:
                 )
             except Exception as exc:
                 logger.error("failed to build master_bias: %s", exc)
+                ledger.error = f"failed to build master_bias: {exc}"
                 return 2
     else:
         logger.warning("no bias frames found; continuing without master bias")
@@ -1002,6 +1119,7 @@ def _run(args: argparse.Namespace) -> int:
                 )
             except Exception as exc:
                 logger.error("failed to build master_darks: %s", exc)
+                ledger.error = f"failed to build master_darks: {exc}"
                 return 2
     else:
         logger.info("no dark frames found; continuing without master darks")
@@ -1141,6 +1259,7 @@ def _run(args: argparse.Namespace) -> int:
                     )
                 except Exception as exc:
                     logger.error("failed to build master_flats: %s", exc)
+                    ledger.error = f"failed to build master_flats: {exc}"
                     return 2
             else:
                 logger.info("all master flats already exist, skipping build")
@@ -1166,6 +1285,7 @@ def _run(args: argparse.Namespace) -> int:
         )
     except Exception as exc:
         logger.error("failed to load calibration set: %s", exc)
+        ledger.error = f"failed to load calibration set: {exc}"
         return 2
 
     # Reduce science frames
@@ -1185,7 +1305,10 @@ def _run(args: argparse.Namespace) -> int:
     if settings.runtime.release_memory:
         release_memory("reduce.before_science_loop", level=logging.INFO)
 
-    statuses: list = []
+    # From here on a frame left without a row failed in reduction, not in calibration.
+    ledger.flag = FailFlag.REDUCTION_EXCEPTION
+    ledger.error = "reduction stopped before this frame was recorded"
+    statuses: list = ledger.rows
     n_success = 0
     n_degraded = 0
     n_failed = 0
@@ -1291,18 +1414,8 @@ def _run(args: argparse.Namespace) -> int:
         release_memory("reduce.after_science_loop", level=logging.INFO)
 
     # Write status CSV
-    if statuses:
-        csv_path = outdir_path / "proc_status.csv"
-        try:
-            fieldnames = statuses[0].keys()
-            with csv_path.open("w", newline="") as f:
-                writer = csv.DictWriter(f, fieldnames=fieldnames)
-                writer.writeheader()
-                writer.writerows(statuses)
-            logger.info("wrote status CSV: %s", csv_path)
-        except Exception as exc:
-            logger.error("failed to write status CSV: %s", exc)
-            return 2
+    if not ledger.write():
+        return 2
 
     # Print summary
     logger.info(

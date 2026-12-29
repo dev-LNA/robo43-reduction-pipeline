@@ -79,7 +79,7 @@ def _settings(**forced) -> Settings:
     return Settings(
         photometry=PhotometrySettings(
             back_size=32, back_filtersize=3, detect_thresh=3.0, seeing_fwhm_arcsec=2.0,
-            aperture_radii_arcsec=RADII, edge_margin_px=10,
+            aperture_diameters_arcsec=tuple(2 * r for r in RADII), edge_margin_px=10,
         ),
         forced=ForcedSettings(**forced),
     )
@@ -535,7 +535,7 @@ def _write_night(tmp_path, shifts):
     config = tmp_path / "forced.toml"
     config.write_text(
         "[photometry]\nback_size = 32\ndetect_thresh = 3.0\nseeing_fwhm_arcsec = 2.0\n"
-        "aperture_radii_arcsec = [1.0, 2.0, 4.0]\nedge_margin_px = 10\n"
+        "aperture_diameters_arcsec = [2.0, 4.0, 8.0]\nedge_margin_px = 10\n"
         "[forced]\ntransparency_min_stars = 5\nsnr_useful = 10.0\ntransparency_snr_min = 10.0\n"
     )
     return paths, config, ra, dec

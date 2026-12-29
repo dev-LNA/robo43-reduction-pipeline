@@ -230,7 +230,7 @@ def test_query_gaia_cone_reuses_cache(tmp_path):
 def test_resolve_reference_mags_unmapped_filter_is_unavailable(tmp_path):
     profile = _profile()  # no gaia_xp, no gaia_transform
     gaia = _fake_gaia_table(_synthetic_catalog(5), true_zp=25.0)
-    mag, _err, _valid, source = gaia_zp.resolve_reference_mags(
+    mag, _err, _valid, _is_xp, source = gaia_zp.resolve_reference_mags(
         gaia,
         filter_name="R",
         profile=profile,
@@ -249,7 +249,7 @@ def test_resolve_reference_mags_xp_missing_falls_back_to_transform(tmp_path):
     def xp_unavailable(_ids):
         raise ImportError("gaiaxpy not installed")
 
-    mag, _err, _valid, source = gaia_zp.resolve_reference_mags(
+    mag, _err, _valid, _is_xp, source = gaia_zp.resolve_reference_mags(
         gaia,
         filter_name="R",
         profile=profile,
@@ -277,7 +277,7 @@ def test_resolve_reference_mags_uses_xp_when_available(tmp_path):
             }
         )
 
-    mag, _err, _valid, source = gaia_zp.resolve_reference_mags(
+    mag, _err, _valid, _is_xp, source = gaia_zp.resolve_reference_mags(
         gaia,
         filter_name="R",
         profile=profile,
@@ -722,7 +722,7 @@ def test_calibrate_frame_mag_calib_zero_colour_for_unmatched_stars(tmp_path):
     catalog = _synthetic_catalog(60, seed=21)
     gaia_full = _fake_gaia_table(catalog, true_zp=24.0, noise=0.01, seed=210)
     # Drop the last 10 sources: those 10 catalogue stars cross-match nothing
-    # (GAIA_SOURCE_ID stays 0, colour is unavailable for them).
+    # (GAIA_SOURCE_ID stays -1, colour is unavailable for them).
     gaia = gaia_full[:-10]
     header = _sci_header()
 
@@ -741,7 +741,7 @@ def test_calibrate_frame_mag_calib_zero_colour_for_unmatched_stars(tmp_path):
     assert gzp.calibrated
     assert gzp.color_coef is not None
 
-    unmatched = np.asarray(out["GAIA_SOURCE_ID"]) == 0
+    unmatched = np.asarray(out["GAIA_SOURCE_ID"]) == -1
     assert unmatched.sum() >= 5
 
     raw_offset = gzp.zp - settings.photometry.instrumental_zp  # "a"; no surface at order 0

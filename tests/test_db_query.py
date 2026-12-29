@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 pytest.importorskip("sqlalchemy")
+
+from sqlalchemy import text
 
 from robo43.db.query import (
     frames_by_path,
@@ -67,15 +71,62 @@ def test_row_carries_the_child_table_columns(engine):
 def test_unprocessed_keeps_frames_without_a_good_row(engine):
     frame_table = stub.table("processed_table")
     with engine.begin() as conn:
-        for raw_id, status, config in (
-            (1, "reduced", "h1"), (2, "reduction_error", "h1"), (4, "reduced_degraded", "h2"),
+        for raw_id, status, config, current in (
+            (1, "reduced", "h1", True), (2, "reduction_error", "h1", True),
+            (4, "reduced_degraded", "h2", True), (5, "reduced", "h1", False),
         ):
             conn.execute(frame_table.insert().values(
                 raw_id=raw_id, instmode="PHOTOMETRY", proc_status=status,
-                pipeline_version="v", config_hash=config,
+                pipeline_version="v", config_hash=config, is_current=current,
             ))
     assert _ids(engine, unprocessed_config_hash="h1") == [2, 4, 5]
     assert _ids(engine, unprocessed_config_hash="h2") == [2, 1, 5]
+
+
+def test_a_missing_processed_table_means_nothing_processed(caplog):
+    engine = stub.make_engine(tables=False)
+    stub.add_raw(engine, 1, f"{N1}/a.fits.fz")
+    assert _ids(engine, unprocessed_config_hash="h1") == [1]
+    assert [r.levelname for r in caplog.records] == ["WARNING"]
+
+
+def _write_manifest(path, uid, night, frames, config="h1"):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({
+        "manifest_uuid": uid, "night": night, "pipeline": {"config_hash": config},
+        "frames": [
+            {"rawpath": rawpath, "rawfile": rawfile, "status": status}
+            for rawpath, rawfile, status in frames
+        ],
+    }))
+
+
+def test_unprocessed_skips_frames_in_unloaded_manifests(engine, tmp_path):
+    one, two = tmp_path / "20251107", tmp_path / "20251108"
+    _write_manifest(one / "manifest.json", "u1", "20251107", [
+        (f"{N1}/a.fits.fz", "a.fits.fz", "degraded"),
+        (f"{N1}/b.fits.fz", "b.fits.fz", "failed"),
+    ])
+    # Matched by rawfile: the raw file has moved since.
+    _write_manifest(two / "manifests" / "u2.json", "u2", "20251108",
+                    [("/elsewhere/c.fits.fz", "c.fits.fz", "ok")])
+    _write_manifest(two / "manifest.json", "u3", "20251108",
+                    [("/data/20251107/raw/20251109/d.fits.fz", "d.fits.fz", "ok")], config="h2")
+    select = {"unprocessed_config_hash": "h1", "outroot": tmp_path}
+    assert _ids(engine, **select) == [2, 5]
+    assert _ids(engine, **select, limit=1) == [2]
+    assert _ids(engine, unprocessed_config_hash="h1") == [2, 1, 4, 5]
+
+    with engine.begin() as conn:
+        conn.execute(text(
+            "CREATE TABLE dev.processed_load "
+            "(manifest_uuid TEXT, night TEXT, loaded_at TEXT, status TEXT)"
+        ))
+        conn.execute(text(
+            "INSERT INTO dev.processed_load (manifest_uuid, status) "
+            "VALUES ('u1', 'loaded'), ('u2', 'failed')"
+        ))
+    assert _ids(engine, **select) == [2, 1, 5]
 
 
 def test_names_and_nights():

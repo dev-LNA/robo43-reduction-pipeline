@@ -487,9 +487,10 @@ def test_group_without_a_pattern_is_built_exactly_as_before(tmp_path):
         fits.open(tmp_path / "b" / "master_flat_R_dome.fits") as b,
     ):
         assert np.array_equal(a[0].data, b[0].data)
-        # (CHECKSUM's comment carries the write time)
-        cards_a = [(c.keyword, c.value) for c in a[0].header.cards if c.keyword != "CHECKSUM"]
-        cards_b = [(c.keyword, c.value) for c in b[0].header.cards if c.keyword != "CHECKSUM"]
+        # (CHECKSUM's comment carries the write time; each master has its own PRODUUID)
+        skip = {"CHECKSUM", "PRODUUID"}
+        cards_a = [(c.keyword, c.value) for c in a[0].header.cards if c.keyword not in skip]
+        cards_b = [(c.keyword, c.value) for c in b[0].header.cards if c.keyword not in skip]
         assert cards_a == cards_b
         assert "GAINPAT" not in a[0].header
 

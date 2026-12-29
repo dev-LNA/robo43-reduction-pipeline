@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import json
 import subprocess
 from pathlib import Path
 
@@ -46,6 +47,8 @@ class FakeStages:
         self.fail = fail
 
     def __call__(self, command, **_kwargs):
+        if command[0] == "git":  # robo43.git_sha() goes through the same subprocess.run
+            return subprocess.CompletedProcess(command, 1, stdout="")
         self.calls.append(command)
         stage = command[3]
         if stage == self.fail:
@@ -101,74 +104,96 @@ def test_common_flags_before_the_action_are_kept(tmp_path, capsys):
     assert "--np 5" in capsys.readouterr().out
 
 
-def test_run_processes_each_night_and_records_it(db, tmp_path, monkeypatch, capsys):
+def _frames(tmp_path, night):
+    manifest = json.loads((tmp_path / "out" / night / "manifest.json").read_text())
+    assert manifest["source_schema"] == "dev"
+    return manifest["frames"]
+
+
+def test_run_processes_each_night_and_writes_its_manifest(db, tmp_path, monkeypatch, capsys):
     stages = FakeStages()
     monkeypatch.setattr(db_run.subprocess, "run", stages)
     assert _run(tmp_path) == 0
     assert [c[3] for c in stages.calls] == ["reduce", "astrometry", "photometry"] * 2
-    (run,) = stub.rows(db, "processing_run")
-    assert (run["status"], run["n_selected"], run["n_ok"], run["n_failed"]) == ("done", 3, 3, 0)
-    assert (run["instrument"], run["stages"]) == ("t80s", "reduce,astrometry,photometry")
-    assert run["selection"]["instrume"] == "SPLUSINST"
-    assert run["finished_at"] is not None
-    counts = stub.counts(db)
-    assert (counts["calib_master"], counts["processed_table"]) == (6, 3)
-    assert counts["processed_photometry"] == 3
+    assert set(stub.counts(db).values()) == {0}  # lnapgdb writes the rows, not db run
+    assert [f["status"] for f in _frames(tmp_path, "20251107")] == ["ok", "ok"]
+    assert [f["rawfile"] for f in _frames(tmp_path, "20251108")] == ["c.fits.fz"]
     assert (tmp_path / "out" / "20251108" / "logs" / "reduce.log").is_file()
     assert "3 reduced" in capsys.readouterr().out
 
-    # Re-ingesting the whole output root changes nothing but adds its own run row.
-    assert _db("ingest", str(tmp_path / "out")) == 0
-    assert stub.counts(db) == {**counts, "processing_run": 2}
-    assert _db("ingest", str(tmp_path / "out"), "--run-id", str(run["id"])) == 0
-    assert stub.counts(db) == {**counts, "processing_run": 2}
-
-    # --unprocessed now selects nothing, and nothing is recorded for it.
+    # The manifests alone mark the delivered frames as processed.
     assert _run(tmp_path, "--unprocessed") == 0
-    assert stub.counts(db)["processing_run"] == 2
+    assert "0 frame(s) selected" in capsys.readouterr().out
+
+    # db ingest is still there for robo43's own tables, and is idempotent.
+    assert _db("ingest", str(tmp_path / "out")) == 0
+    counts = stub.counts(db)
+    assert (counts["calib_master"], counts["processed_table"]) == (6, 3)
+    assert (counts["processed_photometry"], counts["processing_run"]) == (3, 1)
+    (run,) = stub.rows(db, "processing_run")
+    assert _db("ingest", str(tmp_path / "out"), "--run-id", str(run["id"])) == 0
+    assert stub.counts(db) == counts
+
+    # --unprocessed selects nothing.
+    assert _run(tmp_path, "--unprocessed") == 0
+    assert stub.counts(db) == counts
+
+
+@pytest.mark.usefixtures("db")
+def test_unprocessed_remembers_replaced_manifests(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(db_run.subprocess, "run", FakeStages())
+    night = tmp_path / "out" / "20251107"
+    for raw_id in ("1", "2"):
+        assert _run(tmp_path, "--night", "20251107", "--raw-id", raw_id) == 0
+    assert len(list((night / "manifests").glob("*.json"))) == 1
+    capsys.readouterr()
+    assert _run(tmp_path, "--unprocessed", "--dry-run") == 0
+    assert "1 frame(s) selected" in capsys.readouterr().out
 
 
 def test_run_refuses_to_reduce_onto_existing_products(db, tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(db_run.subprocess, "run", FakeStages())
     assert _run(tmp_path, "--night", "20251107") == 0
-    before = stub.counts(db)
+    manifest = tmp_path / "out" / "20251107" / "manifest.json"
+    before = manifest.read_text()
     assert _run(tmp_path, "--night", "20251107") == 2
     assert "already exist" in capsys.readouterr().err
-    assert stub.counts(db) == before
+    assert manifest.read_text() == before
     assert _run(tmp_path, "--night", "20251107", "--clobber") == 0
-    assert stub.counts(db)["processed_table"] == 2
+    assert manifest.read_text() != before
+    assert set(stub.counts(db).values()) == {0}
 
 
-def test_failed_reduce_marks_the_run(db, tmp_path, monkeypatch):
+@pytest.mark.usefixtures("db")
+def test_failed_reduce_fails_the_run_and_reports_the_frames(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(db_run.subprocess, "run", FakeStages(fail="reduce"))
     assert _run(tmp_path, "--night", "20251107") == 1
-    (run,) = stub.rows(db, "processing_run")
-    assert (run["status"], run["n_ok"], run["n_failed"]) == ("failed", 0, 2)
-    assert "reduce exited 2" in run["error"]
-    assert stub.counts(db)["processed_table"] == 0
+    out = capsys.readouterr().out
+    assert "reduce exited 2" in out and "2 failed of 2" in out
+    assert [f["status"] for f in _frames(tmp_path, "20251107")] == ["failed", "failed"]
 
 
-def test_failed_later_stage_still_records_the_products(db, tmp_path, monkeypatch):
+@pytest.mark.usefixtures("db")
+def test_failed_later_stage_still_reports_the_products(tmp_path, monkeypatch):
     stages = FakeStages(fail="astrometry")
     monkeypatch.setattr(db_run.subprocess, "run", stages)
     assert _run(tmp_path, "--night", "20251107") == 1
     assert [c[3] for c in stages.calls] == ["reduce", "astrometry"]
-    assert stub.counts(db)["processed_table"] == 2
+    assert [f["status"] for f in _frames(tmp_path, "20251107")] == ["ok", "ok"]
 
 
-def test_interrupted_run_is_marked_failed(db, tmp_path, monkeypatch):
+@pytest.mark.usefixtures("db")
+def test_interrupted_run_leaves_no_manifest(tmp_path, monkeypatch):
     def interrupt(*_args, **_kwargs):
         raise KeyboardInterrupt
 
     monkeypatch.setattr(db_run.subprocess, "run", interrupt)
     assert _run(tmp_path, "--night", "20251107") == 130
-    (run,) = stub.rows(db, "processing_run")
-    assert run["status"] == "failed"
-    assert run["error"].startswith("KeyboardInterrupt")
+    assert not (tmp_path / "out" / "20251107" / "manifest.json").exists()
 
 
 def test_database_errors_are_reported(monkeypatch, capsys):
     engine = stub.make_engine(tables=False)
     monkeypatch.setattr(cli_db, "make_engine", lambda _settings: engine)
-    assert _db("list", "--instrume", "SPLUSINST", "--unprocessed") == 2
+    assert _db("list", "--instrume", "NOSUCH") == 2
     assert "error: database error" in capsys.readouterr().err

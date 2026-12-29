@@ -1,18 +1,21 @@
-"""``robo43 db run``: select, process night by night with the normal CLI, ingest.
+"""``robo43 db run``: select, process night by night with the normal CLI, write manifests.
 
 The stages are subprocesses of ``python -m robo43.cli.main``, so the database path and the file
 path run the same code.  Each night ``N`` goes to ``OUT = ROOT/N`` with masters in
-``OUT/calib`` and one log per stage in ``OUT/logs``.
+``OUT/calib`` and one log per stage in ``OUT/logs``.  Nothing is written to the database:
+``OUT/manifest.json`` (``docs/CONTRACT_lnapgdb.md``) is what lnapgdb loads, through
+``db.loader_command`` when that is set.  ``start_run``/``finish_run`` serve ``db ingest``.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import os
+import shlex
 import socket
 import subprocess
 import sys
-import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -23,9 +26,11 @@ from sqlalchemy import update
 
 import robo43
 from robo43.cli.reduce import proc_filename
-from robo43.db.ingest import STATUS_CSV, IngestSummary, ingest_outdir, settings_provenance
+from robo43.db.ingest import STATUS_CSV, IngestSummary, read_status_csv, settings_provenance
 from robo43.db.models import build_metadata, reduced_tables
 from robo43.exceptions import ConfigError, DatabaseError
+from robo43.instruments.profile import resolve_profile
+from robo43.products.manifest import MANIFEST_NAME, archive_manifest, build_manifest
 
 if TYPE_CHECKING:
     from sqlalchemy.engine import Engine
@@ -36,6 +41,7 @@ if TYPE_CHECKING:
 __all__ = [
     "STAGES",
     "RunResult",
+    "call_loader",
     "execute_run",
     "finish_run",
     "group_by_night",
@@ -48,14 +54,22 @@ logger = logging.getLogger(__name__)
 
 STAGES: tuple[str, ...] = ("reduce", "astrometry", "photometry")
 UNKNOWN_NIGHT = "unknown"
+#: The status tables a stage makes stale: a reduction invalidates those of the later stages.
+_STALE_TABLES: dict[str, tuple[str, ...]] = {
+    "reduce": (STATUS_CSV, "astrometry_status.csv", "photometry_status.csv"),
+    "astrometry": ("astrometry_status.csv",),
+    "photometry": ("photometry_status.csv",),
+}
 
 
 @dataclass(slots=True)
 class RunResult:
-    run_id: int
     status: str
     n_selected: int
-    summary: IngestSummary
+    n_ok: int = 0
+    n_degraded: int = 0
+    n_failed: int = 0
+    manifests: tuple[Path, ...] = ()
     error: str | None = None
 
 
@@ -205,65 +219,93 @@ def finish_run(
         )
 
 
+def _set_aside(path: Path) -> None:
+    """Keep an earlier run's file as ``<name>.prev`` so it is never read as this run's."""
+    if path.exists():
+        path.replace(path.with_name(f"{path.name}.prev"))
+
+
+def _reduced(outdir: Path, frames: Sequence[RawFrame]) -> list[RawFrame]:
+    """The frames this reduction wrote a product for (all of them without a status table)."""
+    rows = read_status_csv(outdir)
+    if not rows:
+        return list(frames)
+    done = {os.path.abspath(row["path"]) for row in rows if row.get("product_path")}  # noqa: PTH100
+    return [f for f in frames if os.path.abspath(f.raw_path) in done]  # noqa: PTH100
+
+
 def _process_night(
-    engine: Engine,
-    settings: Settings,
     outdir: Path,
     frames: Sequence[RawFrame],
     *,
     stages: Sequence[str],
     common: Sequence[str],
     rms_max: float | None,
-    run_id: int,
-    raw_table: str | None,
-) -> tuple[IngestSummary, list[str]]:
+) -> list[str]:
+    """Run the stages of one night; return the errors."""
     errors: list[str] = []
     outdir.mkdir(parents=True, exist_ok=True)
+    # The batch is incomplete until its manifest is written again.
+    archive_manifest(outdir)
+    _set_aside(outdir / MANIFEST_NAME)
+    for name in {name for stage in stages for name in _STALE_TABLES[stage]}:
+        _set_aside(outdir / name)
+    todo = list(frames)
     for stage in stages:
         command = _stage_command(
-            stage, outdir, frames, common=common, rms_max=rms_max, existing_only=True
+            stage, outdir, todo, common=common, rms_max=rms_max, existing_only=True
         )
         if command is None:
             logger.warning("night %s: no product for stage %s", outdir.name, stage)
             continue
-        status_csv = outdir / STATUS_CSV
-        if stage == "reduce" and status_csv.exists():
-            # Never ingest the table of an earlier run as if it were this one's.
-            status_csv.replace(outdir / f"{STATUS_CSV}.prev")
         log = outdir / "logs" / f"{stage}.log"
-        logger.info("night %s: running %s on %d frame(s)", outdir.name, stage, len(frames))
+        logger.info("night %s: running %s on %d frame(s)", outdir.name, stage, len(todo))
         returncode = _run_stage(command, log)
         if returncode != 0:
             errors.append(f"night {outdir.name}: {stage} exited {returncode} (see {log})")
             logger.error("%s", errors[-1])
-            if stage == "reduce":
-                return IngestSummary(), errors
             break
-    summary = ingest_outdir(
-        engine, settings, outdir, frames=frames, run_id=run_id, raw_table=raw_table
-    )
-    return summary, errors
+        if stage == "reduce":
+            # A frame whose reduction failed keeps its old product exactly as it was.
+            todo = _reduced(outdir, todo)
+    return errors
+
+
+def call_loader(command: str, manifest: Path) -> int | None:
+    """``<command> <manifest>``; the exit code (None: no command, or it did not start)."""
+    if not command.strip():
+        return None
+    try:
+        done = subprocess.run([*shlex.split(command), str(manifest)], check=False)
+    except (OSError, ValueError) as exc:
+        logger.error("cannot run the loader %r on %s: %s", command, manifest, exc)
+        return None
+    level = logging.INFO if done.returncode == 0 else logging.ERROR
+    logger.log(level, "loader exited %d for %s", done.returncode, manifest)
+    return done.returncode
+
+
+def _utc_now() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def execute_run(
-    engine: Engine,
     settings: Settings,
     frames: Sequence[RawFrame],
     *,
     outroot: str | Path,
     stages: Sequence[str],
     instrument: str,
-    selection: Mapping[str, Any],
     common: Sequence[str] = (),
     rms_max: float | None = None,
     clobber: bool = False,
-    raw_table: str | None = None,
+    command: str | None = None,
 ) -> RunResult:
-    """Process ``frames`` and ingest the results under one ``processing_run`` row.
+    """Process ``frames`` night by night and write each night's ``manifest.json``.
 
     Without ``clobber`` a run that would reduce onto existing products is refused before
-    anything is written: ``reduce`` could not replace them, and the frames would be recorded
-    as failed over their good rows.
+    anything is written: ``reduce`` could not replace them, and the frames would be reported
+    as failed.
     """
     root = Path(outroot).resolve()
     groups = group_by_night(frames)
@@ -277,59 +319,52 @@ def execute_run(
         if existing:
             msg = (
                 f"{len(existing)} product(s) already exist (first: {existing[0]}); use "
-                "--clobber, another --outroot, or 'robo43 db ingest' to register them"
+                "--clobber, another --outroot, or 'robo43 manifest' to describe them"
             )
             raise DatabaseError(msg)
 
-    start = time.monotonic()
-    run_id = start_run(
-        engine,
-        settings,
-        instrument=instrument,
-        stages=stages,
-        selection=selection,
-        n_selected=len(frames),
-        outdir=root,
-    )
-    summary = IngestSummary()
+    profile_version = resolve_profile(name=instrument).version
+    result = RunResult(status="done", n_selected=len(frames))
     errors: list[str] = []
-    try:
-        for night, group in groups.items():
-            night_summary, night_errors = _process_night(
-                engine,
-                settings,
-                root / night,
-                group,
-                stages=stages,
-                common=common,
-                rms_max=rms_max,
-                run_id=run_id,
-                raw_table=raw_table,
-            )
-            summary.add(night_summary)
-            errors.extend(night_errors)
-    except BaseException as exc:
-        finish_run(
-            engine,
-            settings,
-            run_id,
-            status="failed",
-            n_selected=len(frames),
-            summary=summary,
-            wall_s=time.monotonic() - start,
-            error=f"{type(exc).__name__}: {exc}",
+    for night, group in groups.items():
+        outdir = root / night
+        started = _utc_now()
+        errors.extend(
+            _process_night(outdir, group, stages=stages, common=common, rms_max=rms_max)
         )
-        raise
-    status = "failed" if errors else "done"
-    error = "; ".join(errors) or None
-    finish_run(
-        engine,
-        settings,
-        run_id,
-        status=status,
-        n_selected=len(frames),
-        summary=summary,
-        wall_s=time.monotonic() - start,
-        error=error,
-    )
-    return RunResult(run_id, status, len(frames), summary, error)
+        run_info = {
+            "source_schema": settings.db.schema_raw or None,
+            "started_utc": started,
+            "finished_utc": _utc_now(),
+            "host": socket.gethostname(),
+            "stages": list(stages),
+            "command": command,
+            "config_hash": settings.config_hash(),
+            "instrument_profile": instrument,
+            "profile_version": profile_version,
+            "night": None if night == UNKNOWN_NIGHT else night,
+            "instrume": group[0].instrume,
+            "telescop": group[0].telescop,
+        }
+        expected = [
+            {"rawpath": f.raw_path, "rawfile": f.filename, "instmode": f.instmode}
+            for f in group
+        ]
+        try:
+            manifest = build_manifest(outdir, run_info=run_info, expected=expected)
+            entries = json.loads(manifest.read_text())["frames"]
+        except Exception as exc:
+            logger.exception("night %s: cannot write the manifest", night)
+            errors.append(f"night {night}: manifest not written: {exc}")
+            result.n_failed += len(group)
+            continue
+        statuses = [entry["status"] for entry in entries]
+        result.n_ok += statuses.count("ok")
+        result.n_degraded += statuses.count("degraded")
+        result.n_failed += statuses.count("failed")
+        result.manifests += (manifest,)
+        call_loader(settings.db.loader_command, manifest)
+
+    if errors:
+        result.status, result.error = "failed", "; ".join(errors)
+    return result

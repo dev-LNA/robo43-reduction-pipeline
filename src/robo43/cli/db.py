@@ -1,9 +1,10 @@
 """``robo43 db`` -- the database-driven front end.
 
 ``db init`` creates the processed-data tables, ``db list`` shows which raw frames a selection
-picks, ``db run`` processes them with the normal stages and records the results, ``db ingest``
-records existing products again.  SQLAlchemy is imported only when an action runs, so this
-module is safe to import without the ``[db]`` extra.
+picks, ``db run`` processes them with the normal stages and writes each night's manifest for
+lnapgdb to load, ``db ingest`` records existing products in robo43's own tables.  SQLAlchemy
+is imported only when an action runs, so this module is safe to import without the ``[db]``
+extra.
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ import argparse
 import csv
 import dataclasses
 import shlex
+import sys
 import time
 from collections.abc import Sequence
 from pathlib import Path
@@ -62,7 +64,8 @@ def _add_selection(parser: argparse.ArgumentParser) -> None:
     group.add_argument(
         "--unprocessed",
         action="store_true",
-        help="only frames not yet reduced with the current configuration",
+        help="only frames not yet reduced with the current configuration: neither in "
+        "processed_table nor (db run) in an unloaded manifest under --outroot",
     )
     group.add_argument("--limit", type=int, default=None)
     group.add_argument(
@@ -81,7 +84,7 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
     _add_selection(listing)
     listing.add_argument("--csv", default=None, help="write the selection to this file")
 
-    run = _add_action(actions, "run", "Process a selection and record the results.", _process)
+    run = _add_action(actions, "run", "Process a selection, write its manifests.", _process)
     _add_selection(run)
     run.add_argument("--outroot", required=True, help="one sub-directory per night is made here")
     run.add_argument("--stages", default="reduce,astrometry,photometry")
@@ -105,7 +108,7 @@ def _with_schemas(settings: Settings, args: argparse.Namespace) -> Settings:
 
 
 def _selection(args: argparse.Namespace, settings: Settings) -> dict[str, Any]:
-    """The query parameters, as given to ``select_raw`` and stored on the run row."""
+    """The query parameters, as given to ``select_raw``."""
     return {
         "instrume": args.instrume,
         "night": args.night,
@@ -118,6 +121,7 @@ def _selection(args: argparse.Namespace, settings: Settings) -> dict[str, Any]:
         "unprocessed_config_hash": settings.config_hash() if args.unprocessed else None,
         "limit": args.limit,
         "raw_table": args.raw_table,
+        "outroot": getattr(args, "outroot", None),
     }
 
 
@@ -221,26 +225,24 @@ def _process(args: argparse.Namespace, settings: Settings) -> int:
                 print(f"[{night} {stage}] {shlex.join(command)}")
             return 0
         result = execute_run(
-            engine,
             settings,
             frames,
             outroot=args.outroot,
             stages=stages,
             instrument=instrument,
-            selection=selection,
             common=common,
             rms_max=args.rms_max,
             clobber=settings.runtime.clobber,
-            raw_table=args.raw_table,
+            command=shlex.join(["robo43", *sys.argv[1:]]),
         )
     finally:
         engine.dispose()
-    s = result.summary
     print(
-        f"run {result.run_id} {result.status}: {s.n_ok} reduced, {s.n_degraded} degraded, "
-        f"{result.n_selected - s.n_ok - s.n_degraded} failed of {result.n_selected}; "
-        f"{s.n_masters} master(s)"
+        f"run {result.status}: {result.n_ok} reduced, {result.n_degraded} degraded, "
+        f"{result.n_failed} failed of {result.n_selected}"
     )
+    for manifest in result.manifests:
+        print(f"manifest: {manifest}")
     if result.error:
         print(f"error: {result.error}")
     return 0 if result.status == "done" else 1

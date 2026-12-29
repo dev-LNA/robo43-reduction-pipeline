@@ -422,7 +422,8 @@ def _run(args: argparse.Namespace) -> int:
             )
             settings = settings.replace(
                 photometry=dataclasses.replace(
-                    settings.photometry, aperture_radii_arcsec=tuple(catalog_radii)
+                    settings.photometry,
+                    aperture_diameters_arcsec=tuple(2.0 * r for r in catalog_radii),
                 )
             )
         built_master, params, quality_rows = _choose_and_build(paths, infos, settings)

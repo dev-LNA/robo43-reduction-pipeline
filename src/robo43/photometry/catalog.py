@@ -13,12 +13,11 @@ on the metrics header (``GAIN``), never used in the noise model.
 
 Detection uses **photutils** exclusively (2.0+; ``sep`` and SExtractor/sewpy
 are not used here): :class:`~photutils.background.Background2D` for the sky,
-:func:`~robo43.astrometry.centroids.measure_fwhm` (reused, not reimplemented)
-for the seeing estimate, :func:`~photutils.segmentation.make_2dgaussian_kernel`
-as the detection-convolution filter -- the photutils equivalent of a
-SExtractor ``.conv`` file, which is why ``settings.photometry.detect_filter``
-(a SExtractor filter-file *name*) is declared in :class:`~robo43.config.PhotometrySettings`
-but not consumed anywhere in this module -- then
+:func:`estimate_seeing_fwhm` for the seeing, SExtractor's 3x3 ``default.conv`` as
+the detection-convolution filter (``settings.photometry.detect_kernel_scale`` > 0
+selects a Gaussian of that fraction of the seeing instead;
+``settings.photometry.detect_filter``, a SExtractor filter-file *name*, is not
+consumed anywhere in this module), then
 :func:`~photutils.segmentation.detect_sources`,
 :func:`~photutils.segmentation.deblend_sources`, and
 :class:`~photutils.segmentation.SourceCatalog` for Kron and circular-aperture
@@ -30,17 +29,15 @@ Bad-pixel masking (background estimation and detection alike) uses only
 documents that bit as flagging roughly a third of all pixels spuriously, so
 masking on it here would discard good sources, not bad pixels.
 
-Centroid-uncertainty columns (``ERRX2_IMAGE``, ``ERRY2_IMAGE``,
-``ERRA_WORLD``, ``ERRB_WORLD``) are deliberately **not emitted**. photutils'
-``SourceCatalog`` has no centroid-uncertainty property -- ``covar_sigx2``/
-``covar_sigy2`` are the source's own second moments (its spatial extent), not
-the variance of the centroid estimate, and writing them into those columns
-would silently record a value wrong by orders of magnitude while looking
-plausible (the same class of silent unit/semantics error this pipeline was
-already bitten by with the ``GAIN`` header keyword -- see
-:mod:`robo43.calib.gain`). All four columns are optional in
-:data:`~robo43.products.catalog.CATALOG_COLUMNS`; a later PSF-fitting stage
-that actually fits a centroid covariance is the right place to fill them.
+Position errors. photutils' ``SourceCatalog`` has no centroid-uncertainty
+property (``covar_sigx2``/``covar_sigy2`` are the source's own second moments,
+its spatial extent), so ``ERRX_IMAGE``/``ERRY_IMAGE`` are propagated here from
+the ``ERR`` plane through the isophotal first moment, as SExtractor's ``ERRX2``
+is: ``sigma_x**2 = sum(err_i**2 (x_i - xc)**2) / (sum I_i)**2`` over the
+segment's good pixels (NaN when that flux is not positive).
+``RA_ERR_arcsec``/``DEC_ERR_arcsec`` are those pixel errors through the linear
+part of the WCS (``RA_ERR`` on the sky, i.e. including cos(dec)); they do not
+include the astrometric solution's own residual (``ASTRRMS``).
 
 ``NUMBER``, ``X_IMAGE``, ``Y_IMAGE`` are 1-based FITS pixel coordinates
 (photutils' own ``xcentroid``/``ycentroid`` are 0-based; this module adds 1).
@@ -68,6 +65,8 @@ from astropy.stats import SigmaClip
 from astropy.table import Table
 from astropy.wcs.utils import proj_plane_pixel_scales
 from photutils.background import Background2D, MedianBackground
+from photutils.detection import find_peaks
+from photutils.psf import fit_fwhm
 from photutils.segmentation import (
     SourceCatalog,
     deblend_sources,
@@ -78,7 +77,7 @@ from photutils.utils.exceptions import NoDetectionsWarning
 from scipy.ndimage import binary_dilation
 
 import robo43
-from robo43.astrometry.centroids import estimate_background, measure_fwhm
+from robo43.astrometry.centroids import estimate_background
 from robo43.exceptions import PhotometryError
 from robo43.products.catalog import CatalogMetrics
 from robo43.products.dq import DQ, FATAL_FLAGS
@@ -98,9 +97,11 @@ __all__ = [
     "FLAG_DEBLENDED",
     "FLAG_NEIGHBOR",
     "FLAG_NONLINEAR",
+    "FLAG_PSF_FAILED",
     "FLAG_SATURATED",
     "FLAG_TRUNCATED",
     "PhotometryResult",
+    "estimate_seeing_fwhm",
     "estimate_sky_background",
     "measure_sources",
     "pixel_scale_arcsec",
@@ -109,6 +110,20 @@ __all__ = [
 #: DQ bits masked out of background estimation and detection. DQ.COSMIC_RAY
 #: is deliberately excluded -- see the module docstring.
 _BAD_PIXEL_FLAGS = int(DQ.SATURATED | DQ.NO_DATA | DQ.DEAD | DQ.HOT | DQ.BAD_COLUMN)
+
+#: Stamps holding one of these are not used for the seeing estimate: a saturated
+#: or non-linear core is flat and reads far wider than the PSF.
+_FWHM_BAD_FLAGS = int(DQ.SATURATED | DQ.NONLINEAR)
+_FWHM_STAMP_HALF = 12
+_FWHM_FIT_SIZE = 11
+#: Peak thresholds (sigma above the sky) tried in turn, and the star counts.
+_FWHM_PEAK_SIGMAS = (30.0, 10.0)
+_FWHM_MAX_STARS = 120
+_FWHM_MIN_STARS = 5
+_FWHM_BOUNDS_PX = (1.0, 23.5)
+
+#: SExtractor's ``default.conv`` (3x3, FWHM = 2 px), normalised.
+_DEFAULT_CONV = np.array([[1.0, 2.0, 1.0], [2.0, 4.0, 2.0], [1.0, 2.0, 1.0]]) / 16.0
 
 #: photutils measures the first-moment Kron radius inside an elliptical
 #: aperture of 6 x (semimajor_sigma, semiminor_sigma), so for non-negative
@@ -132,6 +147,8 @@ FLAG_BAD_PHOTOMETRY = 32
 #: as FLAG_SATURATED just above, from the same `combined` per-source DQ
 #: union; see the loop below.
 FLAG_NONLINEAR = 64
+#: The source's PSF fit failed; set by robo43.photometry.psf_stage, never here.
+FLAG_PSF_FAILED = 128
 
 #: Scalar output columns and their FITS-table-friendly numpy dtypes. Kept
 #: separate from robo43.products.catalog.CATALOG_COLUMNS (which records FITS
@@ -142,8 +159,12 @@ _SCALAR_DTYPES: dict[str, str] = {
     "NUMBER": "i4",
     "X_IMAGE": "f8",
     "Y_IMAGE": "f8",
+    "ERRX_IMAGE": "f4",
+    "ERRY_IMAGE": "f4",
     "ALPHA_J2000": "f8",
     "DELTA_J2000": "f8",
+    "RA_ERR_arcsec": "f4",
+    "DEC_ERR_arcsec": "f4",
     "FLUX_AUTO": "f4",
     "FLUXERR_AUTO": "f4",
     "MAG_AUTO": "f4",
@@ -151,6 +172,8 @@ _SCALAR_DTYPES: dict[str, str] = {
     "BACKGROUND": "f4",
     "FLUX_MAX": "f4",
     "FLUX_RADIUS": "f4",
+    "KRON_RADIUS": "f4",
+    "ISOAREA_IMAGE": "f4",
     "FWHM_IMAGE": "f4",
     "FWHM_WORLD": "f4",
     "A_IMAGE": "f4",
@@ -169,6 +192,7 @@ _SCALAR_DTYPES: dict[str, str] = {
     "FLUX_ERR": "f4",
     "MAG": "f4",
     "MAG_ERR": "f4",
+    "GAIA_SOURCE_ID": "i8",
 }
 
 #: The four vector (N, n_aper) columns; always float32.
@@ -177,13 +201,15 @@ _VECTOR_COLUMNS: tuple[str, ...] = ("FLUX_APER", "FLUXERR_APER", "MAG_APER", "MA
 #: Every column this module emits, in write order. Every name here must be a
 #: key of robo43.products.catalog.CATALOG_COLUMNS.
 COLUMN_NAMES: tuple[str, ...] = (
-    "NUMBER", "X_IMAGE", "Y_IMAGE", "ALPHA_J2000", "DELTA_J2000",
+    "NUMBER", "X_IMAGE", "Y_IMAGE", "ERRX_IMAGE", "ERRY_IMAGE",
+    "ALPHA_J2000", "DELTA_J2000", "RA_ERR_arcsec", "DEC_ERR_arcsec",
     "FLUX_AUTO", "FLUXERR_AUTO", "MAG_AUTO", "MAGERR_AUTO",
     "FLUX_APER", "FLUXERR_APER", "MAG_APER", "MAGERR_APER",
-    "BACKGROUND", "FLUX_MAX", "FLUX_RADIUS", "FWHM_IMAGE", "FWHM_WORLD",
+    "BACKGROUND", "FLUX_MAX", "FLUX_RADIUS", "KRON_RADIUS", "ISOAREA_IMAGE",
+    "FWHM_IMAGE", "FWHM_WORLD",
     "A_IMAGE", "B_IMAGE", "THETA_IMAGE", "ELONGATION", "ELLIPTICITY",
     "FLAGS", "IMAFLAGS_ISO", "NIMAFLAGS_ISO", "SNR",
-    "RA", "DEC", "FWHM", "FLUX", "FLUX_ERR", "MAG", "MAG_ERR",
+    "RA", "DEC", "FWHM", "FLUX", "FLUX_ERR", "MAG", "MAG_ERR", "GAIA_SOURCE_ID",
 )
 
 
@@ -228,7 +254,7 @@ def pixel_scale_arcsec(header: fits.Header, wcs: WCS | None, profile: Instrument
         try:
             scales = proj_plane_pixel_scales(wcs) * 3600.0
             value = float(np.mean(scales))
-        except Exception:  # noqa: BLE001 -- any WCS malformation just falls through
+        except Exception:  # any WCS malformation just falls through
             value = float("nan")
         if np.isfinite(value) and value > 0:
             return value
@@ -242,6 +268,72 @@ def pixel_scale_arcsec(header: fits.Header, wcs: WCS | None, profile: Instrument
         "usable WCS, and no profile.pixel_scale_arcsec"
     )
     raise PhotometryError(msg)
+
+
+def estimate_seeing_fwhm(
+    sci: np.ndarray, dq: np.ndarray, med: float, sd: float, *, fallback_px: float
+) -> float:
+    """Seeing FWHM (px): median circular-Gaussian fit to the brightest unsaturated stars.
+
+    ``med``/``sd`` are the frame's sky level and noise
+    (:func:`~robo43.astrometry.centroids.estimate_background`).  Stamps with a saturated,
+    non-linear or non-finite pixel are skipped and each stamp's border median is its sky.
+    Returns ``fallback_px`` when fewer than 5 stars give a fit.
+
+    Not :func:`~robo43.astrometry.centroids.measure_fwhm`, which stays the astrometry
+    solver's validated estimate: its second moments of the brightest (saturated) stars
+    read about twice the PSF FWHM on crowded T80S frames.
+    """
+    sci = np.asarray(sci)
+    bad = (np.asarray(dq).astype(np.int64) & _FWHM_BAD_FLAGS) != 0
+    half = _FWHM_STAMP_HALF
+    low, high = _FWHM_BOUNDS_PX
+    for nsigma in _FWHM_PEAK_SIGMAS:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", NoDetectionsWarning)
+            peaks = find_peaks(
+                sci,
+                threshold=med + nsigma * sd,
+                box_size=15,
+                mask=bad,
+                border_width=half + 1,
+                npeaks=4000,
+            )
+        if peaks is None:
+            continue
+        peaks.sort("peak_value", reverse=True)
+        values: list[float] = []
+        for x, y in zip(peaks["x_peak"], peaks["y_peak"], strict=True):
+            window = (slice(y - half, y + half + 1), slice(x - half, x + half + 1))
+            stamp = sci[window].astype(np.float64)
+            if stamp.shape != (2 * half + 1,) * 2 or bad[window].any():
+                continue
+            if not np.isfinite(stamp).all():
+                continue
+            border = np.concatenate([stamp[0], stamp[-1], stamp[1:-1, 0], stamp[1:-1, -1]])
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")  # a poor fit is rejected by the median
+                fitted = fit_fwhm(
+                    stamp - np.median(border), xypos=(half, half), fit_shape=_FWHM_FIT_SIZE
+                )
+            if low < float(fitted[0]) < high:
+                values.append(float(fitted[0]))
+            if len(values) == _FWHM_MAX_STARS:
+                break
+        if len(values) >= _FWHM_MIN_STARS:
+            return float(np.median(values))
+    return float(fallback_px)
+
+
+def _detection_kernel(fwhm_px: float, scale: float) -> tuple[object, str]:
+    """``(kernel, DETFILT description)``: ``default.conv``, or a Gaussian when ``scale > 0``."""
+    if scale <= 0:
+        return _DEFAULT_CONV, "default.conv_3x3"
+    fwhm = scale * fwhm_px
+    size = max(5, round(2.5 * fwhm))
+    if size % 2 == 0:
+        size += 1
+    return make_2dgaussian_kernel(fwhm=fwhm, size=size), f"gauss_{fwhm:.2f}px"
 
 
 def estimate_sky_background(
@@ -380,8 +472,10 @@ def _build_metrics(
         pix_scale=scale,
         airmass=airmass,
         aper_rad=tuple(ps.aperture_radii_arcsec),
-        magsys="instrumental",
+        aper_unit="arcsec",
+        magsys="INSTRUMENTAL",
         photomet=False,
+        zp_inst=ps.instrumental_zp,
         gain=gain_e_per_adu,
         rdnoise=profile.read_noise_e,
         sat_level=profile.saturation_adu,
@@ -434,14 +528,12 @@ def measure_sources(
 
     med, sd = estimate_background(sci)
     fallback_px = ps.seeing_fwhm_arcsec / scale
-    fwhm_px = measure_fwhm(sci, med, sd, fallback_px=fallback_px)
+    fwhm_px = estimate_seeing_fwhm(sci, dq, med, sd, fallback_px=fallback_px)
     fwhm_arcsec = fwhm_px * scale
 
-    kernel_size = max(5, int(round(2.5 * fwhm_px)))
-    if kernel_size % 2 == 0:
-        kernel_size += 1
-    kernel = make_2dgaussian_kernel(fwhm=fwhm_px, size=kernel_size)
-    kernel_desc = f"gauss_{fwhm_px:.2f}px"
+    # A filter as wide as the seeing merges pairs closer than about 2 FWHM before
+    # deblending can see a saddle, so the default is the narrow fixed one.
+    kernel, kernel_desc = _detection_kernel(fwhm_px, ps.detect_kernel_scale)
 
     subtracted = sci.astype(np.float64) - bkg.background
     convolved = convolve(subtracted, kernel)
@@ -481,7 +573,7 @@ def measure_sources(
         segm_deblend = deblend_sources(
             convolved,
             segm,
-            npixels=ps.detect_minarea,
+            npixels=ps.deblend_minarea,
             nlevels=ps.deblend_nthresh,
             contrast=ps.deblend_mincont,
             progress_bar=False,
@@ -496,6 +588,13 @@ def measure_sources(
         segm_deblend = segm
         deblended = False
 
+    if deblended:
+        # deblend_minarea only bounds what rises above the saddle: a child whose whole
+        # segment stays below detect_minarea is noise, not a detection.
+        small = segm_deblend.labels[segm_deblend.areas < ps.detect_minarea]
+        if small.size:
+            segm_deblend.remove_labels(small, relabel=True)
+
     localbkg_width = int(min(50, max(5, round(2.5 * fwhm_px))))
 
     # Deliberately NOT passing convolved_data=convolved here (a deviation
@@ -504,9 +603,8 @@ def measure_sources(
     # (semimajor_sigma/semiminor_sigma/fwhm, and therefore FWHM_IMAGE,
     # A_IMAGE, B_IMAGE, ELONGATION, ELLIPTICITY) from convolved_data
     # unconditionally when it is given, which quadrature-broadens the
-    # measured FWHM by roughly sqrt(2) whenever the detection kernel's own
-    # FWHM matches the source's (exactly the case here, since the kernel is
-    # sized from the same fwhm_px). Omitting it (falls back to `subtracted`
+    # measured FWHM by the detection kernel's own width (roughly sqrt(2) when
+    # that matches the source's). Omitting it (falls back to `subtracted`
     # internally) reproduces SExtractor's own convention, where the
     # detection filter drives thresholding/segmentation only and isophotal
     # shape parameters are measured on the unfiltered image. Kron and
@@ -519,6 +617,11 @@ def measure_sources(
         wcs=wcs,
         localbkg_width=localbkg_width,
     )
+    # A segment with no positive flux has no centroid; one such row would make the
+    # Gaia cross-match reject the whole frame.
+    located = np.isfinite(cat.xcentroid) & np.isfinite(cat.ycentroid)
+    if not located.all():
+        cat = cat[np.flatnonzero(located)]
     _bound_kron_radius(cat)
 
     n = len(cat.labels)
@@ -553,6 +656,13 @@ def measure_sources(
         flux_aper[:, j] = f
         fluxerr_aper[:, j] = ferr
 
+    kron_radius = np.asarray(
+        getattr(cat.kron_radius, "value", cat.kron_radius), dtype=np.float64
+    )
+    isoarea = np.asarray(getattr(cat.area, "value", cat.area), dtype=np.float64)
+    errx = np.full(n, np.nan)
+    erry = np.full(n, np.nan)
+
     fwhm_world = fwhm_image * scale / 3600.0
     with np.errstate(divide="ignore", invalid="ignore"):
         snr = np.where(fluxerr_auto > 0, flux_auto / fluxerr_auto, 0.0)
@@ -565,7 +675,7 @@ def measure_sources(
     nimaflags_iso = np.zeros(n, dtype=np.int32)
 
     margin = ps.edge_margin_px
-    max_radius_px = radii_px[-1] if radii_px else 0.0
+    max_radius_px = max(radii_px, default=0.0)
     bbox_xmin = np.asarray(cat.bbox_xmin)
     bbox_xmax = np.asarray(cat.bbox_xmax)
     bbox_ymin = np.asarray(cat.bbox_ymin)
@@ -576,6 +686,20 @@ def measure_sources(
         sl = cat.slices[i]
         seg_sub = segm_deblend.data[sl]
         seg_here = seg_sub == label
+
+        data_sub = subtracted[sl]
+        err_sub = err[sl].astype(np.float64)
+        yy, xx = np.nonzero(
+            seg_here & ~bad_mask[sl] & np.isfinite(data_sub) & np.isfinite(err_sub)
+        )
+        flux_iso = float(data_sub[yy, xx].sum())
+        if flux_iso > 0:
+            var = err_sub[yy, xx] ** 2
+            dx = xx + sl[1].start - (x_image[i] - 1.0)
+            dy = yy + sl[0].start - (y_image[i] - 1.0)
+            errx[i] = np.sqrt(np.sum(var * dx**2)) / flux_iso
+            erry[i] = np.sqrt(np.sum(var * dy**2)) / flux_iso
+
         # A saturated (or otherwise bad-pixel-masked) pixel was excluded from
         # `bad_mask` at detection time, so it was never assigned this
         # source's label -- it shows up as a label-0 hole inside the
@@ -632,13 +756,26 @@ def measure_sources(
     # reports per-source (mirrors quality.py's BADPIX cut, IMAFLAGS_ISO != 0).
     n_badpix = int(np.count_nonzero(nimaflags_iso > 0))
 
+    if wcs is not None:
+        matrix = wcs.pixel_scale_matrix * 3600.0  # arcsec per pixel
+        lng, lat = wcs.wcs.lng, wcs.wcs.lat
+        ra_err = np.hypot(matrix[lng, 0] * errx, matrix[lng, 1] * erry)
+        dec_err = np.hypot(matrix[lat, 0] * errx, matrix[lat, 1] * erry)
+    else:
+        ra_err = np.full(n, np.nan)
+        dec_err = np.full(n, np.nan)
+
     table = Table(
         {
             "NUMBER": np.arange(1, n + 1, dtype=np.int32),
             "X_IMAGE": x_image,
             "Y_IMAGE": y_image,
+            "ERRX_IMAGE": errx.astype(np.float32),
+            "ERRY_IMAGE": erry.astype(np.float32),
             "ALPHA_J2000": alpha,
             "DELTA_J2000": delta,
+            "RA_ERR_arcsec": ra_err.astype(np.float32),
+            "DEC_ERR_arcsec": dec_err.astype(np.float32),
             "FLUX_AUTO": flux_auto.astype(np.float32),
             "FLUXERR_AUTO": fluxerr_auto.astype(np.float32),
             "MAG_AUTO": mag_auto,
@@ -650,6 +787,8 @@ def measure_sources(
             "BACKGROUND": background.astype(np.float32),
             "FLUX_MAX": flux_max.astype(np.float32),
             "FLUX_RADIUS": flux_radius.astype(np.float32),
+            "KRON_RADIUS": kron_radius.astype(np.float32),
+            "ISOAREA_IMAGE": isoarea.astype(np.float32),
             "FWHM_IMAGE": fwhm_image.astype(np.float32),
             "FWHM_WORLD": fwhm_world.astype(np.float32),
             "A_IMAGE": a_image.astype(np.float32),
@@ -668,6 +807,7 @@ def measure_sources(
             "FLUX_ERR": fluxerr_auto.astype(np.float32),
             "MAG": mag_auto.copy(),
             "MAG_ERR": magerr_auto.copy(),
+            "GAIA_SOURCE_ID": np.full(n, -1, dtype=np.int64),
         },
         names=COLUMN_NAMES,
     )

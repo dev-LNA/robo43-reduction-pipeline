@@ -95,7 +95,7 @@ from photutils.aperture import CircularAperture, aperture_photometry
 from photutils.background import SExtractorBackground
 from scipy.spatial import cKDTree
 
-from robo43.astrometry.centroids import estimate_background, measure_fwhm
+from robo43.astrometry.centroids import estimate_background
 from robo43.exceptions import PhotometryError
 from robo43.photometry.catalog import (
     _BAD_PIXEL_FLAGS,
@@ -110,6 +110,7 @@ from robo43.photometry.catalog import (
     FLAG_SATURATED,
     FLAG_TRUNCATED,
     _magnitudes,
+    estimate_seeing_fwhm,
     estimate_sky_background,
     pixel_scale_arcsec,
 )
@@ -773,7 +774,9 @@ def measure_forced(
 
     if fwhm_px is None:
         med, sd = estimate_background(sci)
-        fwhm_px = measure_fwhm(sci, med, sd, fallback_px=ps.seeing_fwhm_arcsec / scale)
+        fwhm_px = estimate_seeing_fwhm(
+            sci, dq, med, sd, fallback_px=ps.seeing_fwhm_arcsec / scale
+        )
     fwhm_px = float(fwhm_px)
     fwhm_arcsec = fwhm_px * scale
 
@@ -880,13 +883,23 @@ def measure_forced(
 
     ra, dec = master.ra[row_sel], master.dec[row_sel]
     shape = _inherit_shape(frame_table, ra, dec, fs.shape_match_radius_arcsec, scale)
+    # Positions are fixed, not measured on this frame: no position errors, Kron
+    # radius or isophotal area of its own.
+    unmeasured = np.full(n_rows, np.nan)
 
     data: dict[str, np.ndarray] = {
         "NUMBER": master.number[row_sel].astype(np.int32),
         "X_IMAGE": x + 1.0,
         "Y_IMAGE": y + 1.0,
+        "ERRX_IMAGE": unmeasured,
+        "ERRY_IMAGE": unmeasured,
         "ALPHA_J2000": ra,
         "DELTA_J2000": dec,
+        "RA_ERR_arcsec": unmeasured,
+        "DEC_ERR_arcsec": unmeasured,
+        "KRON_RADIUS": unmeasured,
+        "ISOAREA_IMAGE": unmeasured,
+        "GAIA_SOURCE_ID": np.full(n_rows, -1, dtype=np.int64),
         "FLUX_AUTO": flux_k,
         "FLUXERR_AUTO": err_k,
         "MAG_AUTO": mag_k,

@@ -35,6 +35,7 @@ from the profile, because overscan detection is now a separate calibration step.
 from __future__ import annotations
 
 import logging
+import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -45,8 +46,10 @@ import numpy as np
 from robo43.calib.masks import minimal_mask, nonlinearity_mask, saturation_mask
 from robo43.calib.overscan import apply_overscan, trim_to_science
 from robo43.products.dq import DQ, DQ_DTYPE
+from robo43.products.failflag import FailFlag, status_from_flags
 from robo43.products.mef import ReducedProduct, calibration_cards
 from robo43.products.nominal_wcs import override_nominal_wcs
+from robo43.products.versioning import new_uuid
 from robo43.products.weight import build_weight
 from robo43.reduce.cosmics import apply_to_dq, detect_cosmics
 
@@ -80,6 +83,11 @@ class ReductionStatus:
     zeropoint: float | None = None
     is_photometric: bool | None = None
     duration_s: float | None = None
+    failflag: int = 0
+    produuid: str | None = None
+    supersedes: str | None = None
+    #: The header ``FILENAME`` when it has one; ``raw_name`` is the name on disk.
+    rawfile: str = ""
 
     def as_row(self) -> dict[str, Any]:
         """Return a flat dict of plain Python scalars and strings, suitable as one CSV row.
@@ -102,6 +110,12 @@ class ReductionStatus:
             "zeropoint": self.zeropoint,
             "is_photometric": self.is_photometric,
             "duration_s": self.duration_s,
+            "failflag": int(self.failflag),
+            "status": status_from_flags(self.failflag),
+            "rawfile": self.rawfile or self.raw_name,
+            "rawpath": os.path.abspath(self.path),  # noqa: PTH100
+            "produuid": self.produuid,
+            "supersedes": self.supersedes,
         }
 
 
@@ -142,23 +156,15 @@ def reduce_frame(
     header_cards: list[tuple[str, Any, str]] = []
 
     # Start with the raw frame
-    from robo43.io.fits_io import read_image
+    from robo43.io.fits_io import raw_file_name, read_image
 
     try:
         data, raw_header = read_image(meta.path, profile)
     except Exception as e:
         logger.error("failed to read raw frame %s: %s", meta.path, e)
-        status = ReductionStatus(
-            path=meta.path,
-            raw_name=meta.path.name,
-            proc_code=4,
-            proc_status="reduction_error",
-            steps_applied=tuple(steps_applied),
-            steps_skipped=tuple(steps_skipped),
-            error=f"failed to read raw frame: {e}",
-            duration_s=time.monotonic() - start_time,
-        )
-        raise  # Propagate the error; the caller's exception handler will record it
+        # The caller's exception handler records the frame; tell it which bit applies.
+        e.robo43_failflag = int(FailFlag.PIXELS_UNREADABLE)
+        raise
 
     # Saturation/non-linearity are evaluated here, on the RAW ADC read,
     # straight out of read_image -- before overscan subtraction, trim,
@@ -308,6 +314,7 @@ def reduce_frame(
     # --- Step 3: Dark Subtraction (scaled) ---
     dark_cards: list[tuple[str, Any, str]] = []
     dark_scale: float | None = None
+    dark_path: Path | None = None
     try:
         dark_selection = calib.dark_for(meta.exptime, meta.ccd_temp,
                                         settings=settings, profile=profile, gain=gain)
@@ -329,6 +336,12 @@ def reduce_frame(
                 data = data - dark_data
                 steps_applied.append("dark")
                 dark_scale = dark_selection.scale
+                # The current_map selection wraps the map under a bare file name.
+                dark_path = (
+                    calib.dark_current_path
+                    if dark_selection.method == "current_map"
+                    else dark_selection.entry.path
+                )
             else:
                 steps_skipped.append("dark")
                 dark_cards = [
@@ -659,6 +672,46 @@ def reduce_frame(
         if key not in product_header:
             product_header[key] = (value, comment)
 
+    # Identity and status (contract section 4.1).
+    flags = _reduction_flags(
+        steps_applied,
+        steps_skipped,
+        bunit=bunit,
+        overscan=overscan,
+        oscan_cards=oscan_cards,
+        settings=settings,
+    )
+    masters = (
+        ("BIAS", "bias", calib.bias_path),
+        ("DARK", "dark", dark_path),
+        ("FLAT", "flat", flat_path),
+        ("MASK", "mask", calib.mask_path),
+    )
+    borrowed = False
+    master_cards: list[tuple[str, Any, str]] = []
+    for prefix, step, path in masters:
+        applied = step in steps_applied
+        uid, sha, from_elsewhere = calib.identity(path if applied else None)
+        borrowed = borrowed or from_elsewhere
+        master_cards.append((f"{prefix}UUID", uid, f"PRODUUID of the master {step}"))
+        master_cards.append((f"{prefix}SHA", sha, ""))
+    if (
+        borrowed
+        or ("bias" in steps_applied and calib.bias_fallback)
+        or ("flat" in steps_applied and calib.flat_fallback.get(meta.filter, False))
+    ):
+        flags |= FailFlag.CALIB_BORROWED
+
+    product_header.remove("PRODSUPR", ignore_missing=True)
+    rawfile = raw_file_name(meta.path)
+    product_header["RAWFILE"] = (rawfile, "raw file name")
+    product_header["RAWPATH"] = (os.path.abspath(meta.path), "")  # noqa: PTH100
+    product_header["PRODUUID"] = (new_uuid(), "uuid4 of this product")
+    product_header["PROCSTAT"] = (status_from_flags(flags), "ok / degraded / failed")
+    product_header["FAILFLAG"] = (int(flags), "failure bits, see robo43 manifest")
+    for key, value, comment in master_cards:
+        product_header[key] = (value, comment)
+
     # Guard against non-finite header values
     for key in list(product_header.keys()):
         try:
@@ -703,6 +756,7 @@ def reduce_frame(
     status = ReductionStatus(
         path=meta.path,
         raw_name=meta.path.name,
+        rawfile=rawfile,
         proc_code=proc_code,
         proc_status=proc_status,
         steps_applied=tuple(steps_applied),
@@ -711,6 +765,41 @@ def reduce_frame(
         product_path=None,  # Caller fills this in
         is_photometric=is_photometric,
         duration_s=duration_s,
+        failflag=int(flags),
     )
 
     return product, status
+
+
+def _reduction_flags(
+    steps_applied: list[str],
+    steps_skipped: list[str],
+    *,
+    bunit: str,
+    overscan: OverscanGeometry | None,
+    oscan_cards: list[tuple[str, Any, str]],
+    settings: Settings,
+) -> FailFlag:
+    """The degraded and warning bits of a frame that was reduced."""
+    flags = FailFlag(0)
+    for step, bit in (
+        ("bias", FailFlag.NO_BIAS),
+        ("dark", FailFlag.NO_DARK),
+        ("flat", FailFlag.NO_FLAT),
+        ("mask", FailFlag.NO_MASK),
+        ("cosmics", FailFlag.COSMICS_SKIPPED),
+        ("weight", FailFlag.WEIGHT_FAILED),
+    ):
+        if step not in steps_applied:
+            flags |= bit
+    if bunit != "electron":
+        flags |= FailFlag.NO_GAIN
+    # apply_overscan's own fallbacks leave the data unchanged and say OSCANCOR = F.
+    fell_back = (
+        settings.calib.overscan_correct
+        and getattr(overscan, "detected", False)
+        and any(card[0] == "OSCANCOR" and card[1] is False for card in oscan_cards)
+    )
+    if overscan is not None and ("overscan" in steps_skipped or fell_back):
+        flags |= FailFlag.OVERSCAN_FAILED
+    return flags

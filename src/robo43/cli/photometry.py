@@ -1,17 +1,34 @@
-"""``robo43 photometry`` -- measure photometry (source detection, aperture/auto fluxes, FWHM, zero point) on existing _proc.fits products.
+"""``robo43 photometry`` -- measure photometry (source detection, aperture/auto
+fluxes, FWHM, Gaia zero point) on existing _proc.fits products.
 
-Reads each input's ``SCI``/``ERR``/``DQ`` planes and header, runs :func:`robo43.photometry.catalog.measure_sources`, and on success writes the resulting CATALOG and CATFLAGS HDUs into every plane. By default nothing is modified in place: a measured copy is written under ``--outdir`` (or a sibling ``photometry`` directory next to the input), and only ``--in-place`` overwrites the input itself. A per-input status CSV is written alongside the outputs, following the convention ``robo43 reduce`` uses for ``proc_status.csv``.
+Reads each input's ``SCI``/``ERR``/``DQ`` planes and header, runs
+:func:`robo43.photometry.catalog.measure_sources` and, for astrometry-solved frames
+(``ASTRSOLV = T``), the Gaia DR3 zero point; writes the CATALOG and CATFLAGS HDUs
+and the ``ZP*``/``APER*`` cards into the product, plus ``<raw stem>_cat.fits``
+(docs/CONTRACT_lnapgdb.md §5) next to it.  An unsolved frame is still measured into
+the product but gets no catalogue file (status ``skipped``).  With
+``photometry.psf`` (the default) each frame also gets PSF photometry
+(:mod:`robo43.photometry.psf_stage`); its failure sets FAILFLAG bit 20 and keeps
+the aperture catalogue.  By default nothing is
+modified in place: a measured copy is written under ``--outdir`` (or a sibling
+``photometry`` directory next to the input), and only ``--in-place`` overwrites the
+input itself.  A per-input ``photometry_status.csv`` (status, FAILFLAG bits 17-20,
+``zpmeth``, catalogue path) is written alongside the outputs, following the
+convention ``robo43 reduce`` uses for ``proc_status.csv``.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
 import dataclasses
 import functools
 import logging
 import multiprocessing
+import os
 import time
+import uuid
 import warnings
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
@@ -24,6 +41,7 @@ from astropy.wcs import WCS, FITSFixedWarning
 
 from robo43.cli.common import configure_from_args
 from robo43.cli.registry import Subcommand, register
+from robo43.config import zp_aperture_in_list
 from robo43.instruments.profile import resolve_profile
 from robo43.io.fits_io import iter_fits_files, read_header, write_fits
 from robo43.logging_setup import log_listener, worker_log_config
@@ -35,10 +53,27 @@ from robo43.memory import (
 )
 from robo43.photometry import gaia_zp
 from robo43.photometry.catalog import measure_sources, pixel_scale_arcsec
-from robo43.products.catalog import build_catalog_hdu
+from robo43.photometry.psf_stage import (
+    PSF_COLUMNS,
+    flag_psf_failures,
+    measure_psf,
+    psf_tools_missing,
+)
+from robo43.products.catalog import (
+    aperture_cards,
+    build_catalog_file,
+    build_catalog_hdu,
+    catalog_file_path,
+    clear_photometry_cards,
+    flux_unit_from_bunit,
+    photometry_cards,
+)
 from robo43.products.dq import DQ_DTYPE, dq_bintable
+from robo43.products.failflag import PHOTOMETRY_BITS, FailFlag, flag_names
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from robo43.config import Settings
     from robo43.instruments.profile import InstrumentProfile
 
@@ -47,6 +82,9 @@ __all__ = ["SUBCOMMAND"]
 logger = logging.getLogger(__name__)
 
 STATUS_CSV_NAME = "photometry_status.csv"
+
+_BLAS_THREAD_VARS = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")
+
 
 STATUS_FIELDNAMES: tuple[str, ...] = (
     "path",
@@ -67,6 +105,14 @@ STATUS_FIELDNAMES: tuple[str, ...] = (
     "catalog_csv",
     "duration_s",
     "error",
+    "status",
+    "failflag",
+    "fail_bits",
+    "zpmeth",
+    "photomet",
+    "lim_mag5",
+    "catalog_file",
+    "catalog_uuid",
 )
 
 #: The CATALOG columns that are true 2-D (N_sources, N_apertures) vectors --
@@ -76,6 +122,8 @@ _APERTURE_VECTOR_COLUMNS: tuple[str, ...] = (
     "FLUXERR_APER",
     "MAG_APER",
     "MAGERR_APER",
+    "MAG_APER_CAL",
+    "MAGERR_APER_CAL",
 )
 
 
@@ -112,7 +160,10 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--aper",
         default=None,
-        help="comma-separated aperture radii in arcsec, overriding settings.photometry.aperture_radii_arcsec",
+        help=(
+            "comma-separated aperture DIAMETERS in arcsec, overriding "
+            "settings.photometry.aperture_diameters_arcsec"
+        ),
     )
     parser.add_argument(
         "--catalog-csv",
@@ -127,8 +178,8 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
         default=False,
         dest="gaia_zp",
         help=(
-            "also compute an optional Gaia DR3 absolute zero-point calibration "
-            "(overrides settings.photometry.abs_calibration=True)"
+            "force the Gaia DR3 absolute zero-point calibration on (the default; "
+            "disable with --set photometry.abs_calibration=false)"
         ),
     )
 
@@ -140,16 +191,24 @@ def _settings_with_overrides(settings: Settings, args: argparse.Namespace) -> Se
     if args.detect_thresh is not None:
         overrides["detect_thresh"] = args.detect_thresh
     if args.aper is not None:
-        overrides["aperture_radii_arcsec"] = tuple(float(a) for a in args.aper.split(","))
+        overrides["aperture_diameters_arcsec"] = tuple(
+            sorted(float(a) for a in args.aper.split(","))
+        )
     if getattr(args, "gaia_zp", False):
         overrides["abs_calibration"] = True
     if not overrides:
         return settings
-    return settings.replace(photometry=dataclasses.replace(settings.photometry, **overrides))
+    photometry = dataclasses.replace(settings.photometry, **overrides)
+    if args.aper is not None:
+        photometry = zp_aperture_in_list(photometry)
+    return settings.replace(photometry=photometry)
 
 
 def _resolved_gain(header: fits.Header) -> float | None:
-    """Read header.get("GAINVAL"). Return None if the card is absent, or if its value is the literal string "NONE" (case-insensitive, after stripping whitespace). GAIN must never be used, citing GAINVAL as the only correct source."""
+    """``GAINVAL``, or ``None`` when absent or the literal string ``"NONE"``.
+
+    ``GAIN`` must never be used: ``GAINVAL`` is the only correct source.
+    """
     gainval = header.get("GAINVAL")
     if gainval is None:
         return None
@@ -200,7 +259,30 @@ def _status_row(path: Path) -> dict[str, Any]:
         "catalog_csv": "",
         "duration_s": None,
         "error": None,
+        "status": None,
+        "failflag": 0,
+        "fail_bits": "",
+        "zpmeth": None,
+        "photomet": None,
+        "lim_mag5": None,
+        "catalog_file": "",
+        "catalog_uuid": "",
     }
+
+
+def _set_failflag(row: dict[str, Any], flag: int) -> None:
+    row["failflag"] = flag
+    row["fail_bits"] = ";".join(flag_names(flag))
+
+
+def _limiting_mag(zp: float, sky_rms: float, radius_px: float) -> float | None:
+    """5-sigma limiting magnitude in a circular aperture of ``radius_px``:
+    ``zp - 2.5 log10(5 sky_rms sqrt(pi r**2))`` (sky noise only, no aperture
+    correction: ``zp`` is the zero point of that aperture's own magnitudes)."""
+    noise = sky_rms * np.sqrt(np.pi) * radius_px
+    if not np.isfinite(noise) or noise <= 0:
+        return None
+    return float(zp - 2.5 * np.log10(5.0 * noise))
 
 
 def _flatten_aperture_columns_for_csv(table: Table) -> Table:
@@ -231,6 +313,21 @@ def _flatten_aperture_columns_for_csv(table: Table) -> Table:
     return flat
 
 
+@contextlib.contextmanager
+def _single_threaded_blas() -> Iterator[None]:
+    """One BLAS/OpenMP thread in the worker processes spawned inside this block."""
+    saved = {name: os.environ.get(name) for name in _BLAS_THREAD_VARS}
+    os.environ.update(dict.fromkeys(_BLAS_THREAD_VARS, "1"))
+    try:
+        yield
+    finally:
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
 def _process_one(
     path: Path,
     *,
@@ -241,6 +338,7 @@ def _process_one(
     overwrite: bool,
     catalog_csv: bool,
     dry_run: bool,
+    psf_available: bool = True,
 ) -> dict[str, Any]:
     row = _status_row(path)
     start = time.monotonic()
@@ -261,7 +359,8 @@ def _process_one(
             gain = _resolved_gain(header)
 
             result = measure_sources(
-                sci, err, dq, header=header, settings=settings, profile=profile, wcs=wcs, gain_e_per_adu=gain
+                sci, err, dq, header=header, settings=settings, profile=profile, wcs=wcs,
+                gain_e_per_adu=gain,
             )
 
             row.update(
@@ -283,33 +382,113 @@ def _process_one(
 
             if dry_run:
                 logger.info('dry-run: %s would measure -> %s', path, out_path)
+                row["status"] = "skipped"
                 row["duration_s"] = time.monotonic() - start
                 return row
 
-            if settings.photometry.abs_calibration:
-                scale = pixel_scale_arcsec(header, wcs, profile)
-                filter_name = _frame_filter(header, profile)
-                cache_dir = out_path.parent / gaia_zp.DEFAULT_GAIA_CACHE_DIRNAME
-                gzp, calibrated_table = gaia_zp.calibrate_frame(
-                    result.table, header=header, wcs=wcs, settings=settings, profile=profile,
-                    gain_e_per_adu=gain, scale=scale, filter_name=filter_name, cache_dir=cache_dir,
+            ps = settings.photometry
+            solved = header.get("ASTRSOLV") is True
+            celestial = wcs if wcs.has_celestial else None
+            scale = pixel_scale_arcsec(header, celestial, profile)
+            filter_name = _frame_filter(header, profile)
+            flux_unit = flux_unit_from_bunit(header.get("BUNIT"))
+            diameters = ps.aperture_diameters_arcsec
+
+            # Before the calibration, which fits ZPPSF on these columns.
+            psf = None
+            if ps.psf:
+                psf = measure_psf(
+                    sci, err, dq, result.table, scale=scale, ps=ps, name=path.name,
+                    available=psf_available,
                 )
-                result = dataclasses.replace(result, table=calibrated_table)
-                result.metrics.zp = gzp.zp
-                result.metrics.zp_err = gzp.zp_err
-                result.metrics.zp_rms = gzp.zp_rms
-                result.metrics.zp_nstar = gzp.n
-                result.metrics.zp_cat = "gaia" if gzp.zp is not None else None
-                result.metrics.zp_band = gzp.filter
-                for key, value, comment in gaia_zp.header_cards(gzp):
-                    header[key] = (value, comment)
+                result = dataclasses.replace(result, table=psf.table)
+
+            # Calibration needs the solved positions; its failure never loses
+            # the instrumental photometry (ZPMETH=none, ZP_FAILED).
+            gzp = None
+            table = result.table
+            if ps.abs_calibration and solved:
+                cache_dir = out_path.parent / gaia_zp.DEFAULT_GAIA_CACHE_DIRNAME
+                try:
+                    gzp, table = gaia_zp.calibrate_frame(
+                        result.table, header=header, wcs=celestial, settings=settings,
+                        profile=profile, gain_e_per_adu=gain, scale=scale,
+                        filter_name=filter_name, cache_dir=cache_dir,
+                    )
+                except Exception as exc:
+                    logger.warning("zero-point calibration failed for %s: %s", path, exc)
+                    gzp, table = None, result.table
+
+            metrics = result.metrics
+            metrics.zp_meth = "none"
+            metrics.photomet = False
+            metrics.zp_band = filter_name
+            metrics.zp_aper = ps.gaia_zp_aperture_arcsec or "AUTO"
+            if psf is not None:
+                for name, value in psf.metrics.items():
+                    setattr(metrics, name, value)
+            if gzp is not None:
+                metrics.zp_nstar = gzp.n
+                metrics.zp_nxp = gzp.n_xp
                 row.update(
                     zp_abs=gzp.zp, zp_abs_err=gzp.zp_err, zp_abs_n=gzp.n, zp_abs_rms=gzp.zp_rms,
                 )
+            if gzp is not None and gzp.calibrated:
+                metrics.zp = gzp.zp
+                metrics.zp_err = gzp.zp_err
+                metrics.zp_rms = gzp.zp_rms
+                metrics.zp_cat = "gaia_dr3"
+                metrics.zp_meth = gzp.method
+                metrics.zp_colb = gzp.color_coef
+                metrics.zp_colc0 = gzp.color_c0
+                metrics.zp_colnm = "BP-RP" if gzp.color_coef is not None else None
+                metrics.zp_surfo = gzp.surface_order
+                metrics.zp_surf = gzp.surface_coef or None
+                metrics.photomet = True
+                metrics.magsys = "AB"
+                # MAG_AUTO fits have no fixed aperture: quote the limit in one of
+                # radius FWHM.
+                radius_px = (
+                    ps.gaia_zp_aperture_arcsec / 2.0 / scale
+                    if ps.gaia_zp_aperture_arcsec
+                    else result.fwhm_px
+                )
+                metrics.lim_mag5 = _limiting_mag(gzp.zp, result.sky_rms, radius_px)
+                if gzp.zp_psf is not None:
+                    metrics.zp_psf = gzp.zp_psf
+                    metrics.zp_psf_err = gzp.zp_psf_err
+                    metrics.zp_psf_n = gzp.zp_psf_n
+                    metrics.zp_psf_colb = gzp.color_psf_coef
+                    metrics.zp_psf_colc0 = gzp.color_psf_c0
+                    metrics.zp_psf_surf = gzp.surface_psf_coef or None
+            # After the calibration, so bit 128 never changes the reference stars.
+            if psf is not None and not psf.failed:
+                flag_psf_failures(table)
+            result = dataclasses.replace(result, table=table)
+
+            flag = 0
+            if solved:
+                if result.n_sources < ps.min_sources:
+                    flag |= int(FailFlag.FEW_SOURCES)
+                if metrics.zp_meth == "none":
+                    flag |= int(FailFlag.ZP_FAILED)
+            if psf is not None and psf.failed:
+                flag |= int(FailFlag.PSF_FAILED)
+
+            clear_photometry_cards(header)
+            if gzp is not None:
+                for key, value, comment in gaia_zp.header_cards(gzp):
+                    header[key] = (value, comment)
+            for key, value, comment in photometry_cards(metrics, diameters=diameters, scale=scale):
+                header[key] = (value, comment)
+            if "FAILFLAG" in header:
+                header["FAILFLAG"] = (int(header["FAILFLAG"]) & ~int(PHOTOMETRY_BITS)) | flag
 
             catalog_hdu = build_catalog_hdu(
-                result.table, result.metrics, aperture_radii=settings.photometry.aperture_radii_arcsec
+                table, metrics, aperture_radii=ps.aperture_radii_arcsec, flux_unit=flux_unit
             )
+            for key, value, comment in aperture_cards(diameters, scale):
+                catalog_hdu.header[key] = (value, comment)
             catflags_hdu = dq_bintable()
 
             for name in ("CATALOG", "CATFLAGS"):
@@ -321,9 +500,34 @@ def _process_one(
             out_path.parent.mkdir(parents=True, exist_ok=True)
             write_fits(out_path, hdul, overwrite=overwrite or in_place)
 
+            # The delivered per-frame catalogue: astrometry-solved frames only.
+            cat_path = catalog_file_path(out_path)
+            if solved:
+                catalog_uuid = str(uuid.uuid4())
+                cat_hdul = build_catalog_file(
+                    table, metrics, sci_header=header, image_shape=sci.shape,
+                    diameters=diameters, scale=scale, flux_unit=flux_unit,
+                    catalog_uuid=catalog_uuid,
+                )
+                write_fits(cat_path, cat_hdul, overwrite=True)
+                row.update(status="ok", catalog_file=str(cat_path), catalog_uuid=catalog_uuid)
+            else:
+                row["status"] = "skipped"
+                logger.info("%s: astrometry not solved; no catalogue file", path)
+                if cat_path.exists():
+                    logger.warning(
+                        "%s: %s is left over from an earlier solved run", path, cat_path
+                    )
+            row.update(
+                zpmeth=metrics.zp_meth, photomet=metrics.photomet, lim_mag5=metrics.lim_mag5
+            )
+            _set_failflag(row, flag)
+
     except Exception as exc:  # never let one frame's error abort the whole batch
         logger.error("photometry failed for %s: %s", path, exc)
         row["error"] = str(exc)
+        row["status"] = "failed"
+        _set_failflag(row, int(FailFlag.PHOT_FAILED))
         row["duration_s"] = time.monotonic() - start
         return row
 
@@ -336,9 +540,10 @@ def _process_one(
     if catalog_csv:
         csv_path = out_path.parent / f"{out_path.stem}_catalog.csv"
         try:
-            _flatten_aperture_columns_for_csv(result.table).write(
-                csv_path, format="csv", overwrite=True
-            )
+            flat = _flatten_aperture_columns_for_csv(result.table)
+            # The CSV keeps its aperture-only layout: the forced stage writes the same one.
+            flat.remove_columns([name for name in PSF_COLUMNS if name in flat.colnames])
+            flat.write(csv_path, format="csv", overwrite=True)
             row["catalog_csv"] = str(csv_path)
         except Exception as exc:
             logger.warning("failed to write catalog CSV %s for %s: %s", csv_path, path, exc)
@@ -386,6 +591,13 @@ def _run(args: argparse.Namespace) -> int:
         stage="photometry",
     )
 
+    psf_available = True
+    if settings.photometry.psf and not settings.runtime.dry_run:
+        missing = psf_tools_missing()
+        if missing is not None:
+            logger.warning("no PSF photometry in this run (PSF_FAILED): %s", missing)
+            psf_available = False
+
     fn = functools.partial(
         _process_one,
         profile=profile,
@@ -395,6 +607,7 @@ def _run(args: argparse.Namespace) -> int:
         overwrite=args.overwrite,
         catalog_csv=args.catalog_csv,
         dry_run=settings.runtime.dry_run,
+        psf_available=psf_available,
     )
 
     if settings.runtime.release_memory:
@@ -406,7 +619,7 @@ def _run(args: argparse.Namespace) -> int:
         mp_queue: multiprocessing.Queue = mp_ctx.Queue()
         listener = log_listener(mp_queue)
         try:
-            with ProcessPoolExecutor(
+            with _single_threaded_blas(), ProcessPoolExecutor(
                 max_workers=nprocs,
                 mp_context=mp_ctx,
                 max_tasks_per_child=1,

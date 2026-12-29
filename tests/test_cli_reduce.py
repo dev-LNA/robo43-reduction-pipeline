@@ -192,7 +192,7 @@ def test_reduce_end_to_end(tmp_path):
     # Verify CSV has 3 rows (header + 3 data rows)
     with csv_path.open() as f:
         lines = f.readlines()
-    assert len(lines) == 4  # header + 3 rows
+    assert len(lines) == 5  # header + 3 reduced + the VALID=False frame's failure row
 
 
 def test_reduce_skips_invalid_frames(tmp_path):
@@ -507,6 +507,12 @@ def test_reduce_csv_structure(tmp_path):
         "zeropoint",
         "is_photometric",
         "duration_s",
+        "failflag",
+        "status",
+        "rawfile",
+        "rawpath",
+        "produuid",
+        "supersedes",
     }
     assert set(rows[0].keys()) == expected_keys
 
@@ -844,7 +850,7 @@ def test_reduce_parallel_matches_serial(tmp_path):
     assert len(rows_serial) == 3
     assert len(rows_parallel) == 3
 
-    ignore_keys = {"duration_s", "path", "product_path"}
+    ignore_keys = {"duration_s", "path", "product_path", "produuid"}
     for row_serial, row_parallel in zip(rows_serial, rows_parallel):
         for key in row_serial:
             if key in ignore_keys:

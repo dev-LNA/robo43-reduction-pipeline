@@ -1,6 +1,6 @@
-"""Optional Gaia DR3 absolute zero-point calibration.
+"""Gaia DR3 absolute zero-point calibration (on by default).
 
-This module adds an *optional*, off-by-default absolute photometric
+This module adds an absolute photometric
 calibration on top of the existing instrumental photometry
 (:mod:`robo43.photometry.catalog`). It never alters ``FLUX_AUTO``,
 ``FLUXERR_AUTO``, ``MAG_AUTO``, ``MAGERR_AUTO``, any ``*_APER`` column, or
@@ -10,8 +10,9 @@ must see identical numbers whether or not this module ever runs. Everything
 here is additive: new ``REFMAG``/``REFMAGERR``/``GAIA_SOURCE_ID``/
 ``GAIA_SEP_ARCSEC`` columns for cross-matched sources, new
 ``MAG_CALIB``/``MAGERR_CALIB``/``MAG_APER_CAL``/``MAGERR_APER_CAL`` columns
-*only* when a zero point was actually fit, and a handful of SCI-header cards
-(``ZPABS*``, ``ZPTnn``).
+*only* when the zero point passed the quality cuts, and a handful of SCI-header
+cards (``ZPABS*``, ``ZPTnn``; the contract's ``ZP*`` cards are written by
+:func:`robo43.products.catalog.photometry_cards`).
 
 The Gaia cone query is bounded two ways an unfiltered query is not: a
 magnitude limit (``settings.photometry.gaia_gmax``, applied server-side and
@@ -34,7 +35,11 @@ per-tile/spatial diagnostics) is further restricted to reference stars
 brighter than ``gaia_zp_refmag_max``; ``REFMAG``/``REFMAGERR`` are still
 populated for every cross-matched source regardless of that cut.
 
-Reference-magnitude order (design requirement 1):
+Reference-magnitude order (design requirement 1), decided **per star**: (a)
+where the star has it, (b) otherwise. ``GaiaZeroPoint.method`` (``ZPMETH``) is
+``gaia_xp`` when every star used in the fit took (a), ``gaia_phot`` when none
+did, ``mixed`` otherwise (``n_xp`` = ``ZPNXP``), ``none`` without an accepted
+zero point.
 
     (a) Gaia DR3 XP low-resolution-spectra synthetic photometry, in the
         instrument's own filter system -- ``gaiaxpy``'s ``PhotometricSystem
@@ -48,6 +53,10 @@ Reference-magnitude order (design requirement 1):
         magnitude (:data:`GAIA_TRANSFORMS`, coefficients from Riello et al.
         2021 -- see that dict's docstring for the exact citation), mapped
         per instrument via ``[instrument.filters.gaia_transform]``.
+
+(J-PLUS XP and SDSS-transform magnitudes are not identical systems -- for T80S
+R they differ by 0.02-0.06 mag, see t80s.toml -- so ``mixed`` marks a fit that
+combined them.)
 
 A filter with neither mapping degrades to "calibration unavailable"
 (``GaiaZeroPoint.source == "unavailable"``), logged, never an error.
@@ -69,6 +78,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import logging
+import os
 import re
 import time
 from collections.abc import Callable
@@ -81,10 +91,11 @@ import numpy as np
 from astropy import units as u
 from astropy.coordinates import SkyCoord
 from astropy.stats import sigma_clip
-from astropy.table import Table
+from astropy.table import Table, vstack
 
 from robo43.io.meta import FrameMeta
 from robo43.photometry import quality
+from robo43.photometry.psf import PSF_BAD_BITS
 
 if TYPE_CHECKING:
     from astropy.io import fits
@@ -393,6 +404,31 @@ def _default_gaia_cone_query(
     raise last_exc
 
 
+def _read_cache(path: Path) -> Table | None:
+    """A cached table, or ``None`` when absent or unreadable."""
+    if not path.exists():
+        return None
+    try:
+        return Table.read(path)
+    except Exception as exc:
+        logger.warning("unreadable Gaia cache %s (%s); querying again", path, exc)
+        return None
+
+
+def _write_cache(table: Table, path: Path) -> None:
+    """Write a cache file atomically (frames are calibrated in parallel).
+
+    A cache-write failure is logged and never fails the calibration.
+    """
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        table.write(tmp, format="fits", overwrite=True)
+        tmp.replace(path)
+    except Exception as exc:
+        logger.warning("failed to write Gaia cache %s: %s", path, exc)
+        tmp.unlink(missing_ok=True)
+
+
 def _apply_gmax_cut(table: Table, gmax: float) -> Table:
     """Drop rows with a NaN or >= ``gmax`` ``phot_g_mean_mag``, so an
     injected test fake -- or any query result -- honours the configured
@@ -431,19 +467,15 @@ def query_gaia_cone(
     cache_dir = Path(cache_dir)
     cache_dir.mkdir(parents=True, exist_ok=True)
     cache_path = cache_dir / f"{_cache_key(ra_deg, dec_deg, radius_deg, gmax)}.fits"
-    if cache_path.exists():
+    table = _read_cache(cache_path)
+    if table is not None:
         logger.info("Gaia cone cache hit: %s", cache_path)
-        table = Table.read(cache_path)
     else:
         fn = query_fn or functools.partial(
             _default_gaia_cone_query, catalog=catalog, gmax=gmax, timeout_s=timeout_s
         )
         table = fn(ra_deg, dec_deg, radius_deg)
-        try:
-            table.write(cache_path, format="fits", overwrite=True)
-        except Exception as exc:
-            # A cache-write failure must not fail the calibration.
-            logger.warning("failed to write Gaia cone cache %s: %s", cache_path, exc)
+        _write_cache(table, cache_path)
     return _apply_gmax_cut(table, gmax)
 
 
@@ -523,28 +555,63 @@ def gaia_quality_mask(gaia: Table, *, ruwe_max: float = 1.4) -> np.ndarray:
 # ---------------------------------------------------------------------------
 
 
-def _find_gaiaxpy_columns(df: Any, band: str) -> tuple[str, str] | None:
-    """Locate ``(mag_col, err_col)`` for ``band`` in a ``gaiaxpy.generate()`` result.
+def _gaiaxpy_mag_and_error(df: Any, band: str) -> tuple[np.ndarray, np.ndarray] | None:
+    """``(mag, magerr)`` for ``band`` out of a ``gaiaxpy.generate()`` result.
 
-    gaiaxpy's documented naming (``<system_label>_mag_<band>`` /
-    ``<system_label>_mag_error_<band>``) is not hardcoded here in case a
-    future release changes it: any column containing both ``band`` and
-    "mag" (case-insensitive) is a candidate, split into magnitude/error by
-    whether "error" also appears. Returns ``None`` -- never raises -- if
-    that search is not exactly one-to-one.
+    gaiaxpy (2.1) returns ``<system>_mag_<band>``, ``<system>_flux_<band>`` and
+    ``<system>_flux_error_<band>`` -- no magnitude error, which is therefore
+    propagated from the flux (``2.5/ln(10) * flux_error/flux``). A
+    ``<system>_mag_error_<band>`` column is used when present. Columns are
+    matched on their suffix, not the system label; returns ``None`` -- never
+    raises -- unless each needed suffix matches exactly one column.
     """
-    cols = list(df.columns)
-    mag_candidates = [
-        c
-        for c in cols
-        if band.lower() in c.lower() and "mag" in c.lower() and "error" not in c.lower()
-    ]
-    err_candidates = [
-        c for c in cols if band.lower() in c.lower() and "mag" in c.lower() and "error" in c.lower()
-    ]
-    if len(mag_candidates) != 1 or len(err_candidates) != 1:
+
+    def _one(kind: str) -> str | None:
+        suffix = f"_{kind}_{band}".lower()
+        found = [c for c in df.columns if c.lower().endswith(suffix)]
+        return found[0] if len(found) == 1 else None
+
+    mag_col = _one("mag")
+    if mag_col is None:
         return None
-    return mag_candidates[0], err_candidates[0]
+    mag = np.asarray(df[mag_col], dtype=np.float64)
+
+    err_col = _one("mag_error")
+    if err_col is not None:
+        return mag, np.asarray(df[err_col], dtype=np.float64)
+
+    flux_col, flux_err_col = _one("flux"), _one("flux_error")
+    if flux_col is None or flux_err_col is None:
+        return None
+    flux = np.asarray(df[flux_col], dtype=np.float64)
+    flux_err = np.asarray(df[flux_err_col], dtype=np.float64)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        err = np.where(flux > 0, 2.5 / np.log(10.0) * flux_err / flux, np.nan)
+    return mag, err
+
+
+def _download_xp_continuous(source_ids: list[int]) -> Any:
+    """Gaia DR3 XP continuous mean spectra (a DataFrame) from the datalink service.
+
+    Fetched here instead of handing ``gaiaxpy.generate`` the id list: gaiaxpy
+    2.1.4 asks for ``data_structure="raw"``, which the archive now rejects
+    (HTTP 500, "valid ones are: DATAMODEL_GAIA, DATAMODEL_STANDARD").
+    """
+    from astroquery.gaia import Gaia
+
+    products = Gaia.load_data(
+        ids=list(source_ids),
+        format="csv",
+        data_release="Gaia DR3",
+        data_structure="DATAMODEL_GAIA",
+        retrieval_type="XP_CONTINUOUS",
+        avoid_datatype_check=True,
+    )
+    for name, tables in products.items():
+        if "continuous" in name.lower() and tables:
+            return tables[0].to_pandas()
+    msg = "no XP continuous spectra returned for the requested sources"
+    raise ValueError(msg)
 
 
 def xp_synthetic_mags(
@@ -564,20 +631,21 @@ def xp_synthetic_mags(
     ``timeout_s`` (enforced with a one-shot ``ThreadPoolExecutor``, since
     gaiaxpy's own call offers no timeout of its own), so the caller always
     has a well-defined fallback to the colour-transform path (b). Cached on
-    disk next to the cone-search cache, keyed the same way (one XP query per
-    field). ``source_ids`` is expected to already be capped by the caller
-    (:func:`resolve_reference_mags`'s ``xp_source_ids``) -- this function
-    requests exactly the ids it is given.
+    disk next to the cone-search cache, keyed the same way; only ids not yet
+    in the cache are requested (an id the archive has no XP spectrum for is
+    cached as NaN). ``source_ids`` is expected to already be capped by the
+    caller (:func:`resolve_reference_mags`'s ``xp_source_ids``).
     """
     cache_dir = Path(cache_dir)
     cache_dir.mkdir(parents=True, exist_ok=True)
     cache_path = cache_dir / f"{cache_key}_xp_{band}.fits"
-    if cache_path.exists():
-        logger.info("Gaia XP synthetic photometry cache hit: %s", cache_path)
-        return Table.read(cache_path)
-
-    if not source_ids:
-        return None
+    cached = _read_cache(cache_path)
+    known = set() if cached is None else {int(v) for v in cached["source_id"]}
+    missing = [int(v) for v in source_ids if int(v) not in known]
+    if not missing:
+        if cached is not None:
+            logger.info("Gaia XP synthetic photometry cache hit: %s", cache_path)
+        return cached
 
     fn = generate_fn
     if fn is None:
@@ -585,11 +653,11 @@ def xp_synthetic_mags(
             from gaiaxpy import PhotometricSystem, generate
         except ImportError:
             logger.info("gaiaxpy not installed; falling back to the Gaia G/BP/RP colour transform")
-            return None
+            return cached
 
         def fn(ids: list[int]) -> Any:
             return generate(
-                list(ids),
+                _download_xp_continuous(ids),
                 photometric_system=PhotometricSystem.JPLUS,
                 save_file=False,
                 truncation=False,
@@ -597,36 +665,37 @@ def xp_synthetic_mags(
 
     executor = ThreadPoolExecutor(max_workers=1)
     try:
-        df = executor.submit(fn, source_ids).result(timeout=timeout_s)
+        df = executor.submit(fn, missing).result(timeout=timeout_s)
     except Exception as exc:
         # Any archive/network/gaiaxpy failure, or an expired timeout,
         # degrades gracefully to path (b).
         logger.warning(
             "Gaia XP synthetic photometry query failed (%s); falling back to colour transform", exc
         )
-        return None
+        return cached
     finally:
         executor.shutdown(wait=False)
 
-    located = _find_gaiaxpy_columns(df, band)
+    located = _gaiaxpy_mag_and_error(df, band)
     if located is None:
         logger.warning(
             "could not find band %r in gaiaxpy output columns %s; falling back",
             band,
             list(df.columns),
         )
-        return None
-    mag_col, err_col = located
+        return cached
 
+    got = np.asarray(df["source_id"], dtype=np.int64)
+    absent = np.setdiff1d(np.asarray(missing, dtype=np.int64), got)
+    nans = np.full(absent.size, np.nan)
     out = Table()
-    out["source_id"] = np.asarray(df["source_id"], dtype=np.int64)
-    out["xp_mag"] = np.asarray(df[mag_col], dtype=np.float64)
-    out["xp_mag_err"] = np.asarray(df[err_col], dtype=np.float64)
+    out["source_id"] = np.concatenate([got, absent])
+    out["xp_mag"] = np.concatenate([located[0], nans])
+    out["xp_mag_err"] = np.concatenate([located[1], nans])
+    if cached is not None:
+        out = vstack([cached, out], metadata_conflicts="silent")
 
-    try:
-        out.write(cache_path, format="fits", overwrite=True)
-    except Exception as exc:
-        logger.warning("failed to write Gaia XP cache %s: %s", cache_path, exc)
+    _write_cache(out, cache_path)
     return out
 
 
@@ -642,22 +711,30 @@ def resolve_reference_mags(
     xp_generate_fn: Callable[[list[int]], Any] | None = None,
     xp_source_ids: set[int] | None = None,
     xp_timeout_s: float = 300.0,
-) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None, str]:
-    """Reference magnitude per row of ``gaia``, in the fixed design order
-    (a) XP synthetic photometry, (b) colour transform.
+) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None, np.ndarray | None, str]:
+    """Reference magnitude per row of ``gaia``, chosen **per star**: (a) XP
+    synthetic photometry where the star has it, (b) the colour transform
+    otherwise.
 
     ``xp_source_ids``, when given, restricts the XP request (path a) to
     only those ``gaia["source_id"]`` values -- see
     :func:`_brightest_xp_candidates`, which caps and orders them
     brightest-first before :func:`calibrate_frame` passes them here; rows
-    of ``gaia`` whose id is not in the set simply get a NaN XP magnitude
-    and fall through to path (b) if nothing else in the table is valid.
-    ``None`` (the default) requests XP for every row, as before.
+    of ``gaia`` whose id is not in the set fall through to path (b).
+    ``None`` (the default) requests XP for every row.
 
-    Returns ``(mag, mag_err, valid_mask, source_label)``; ``mag`` is
-    ``None`` (``source_label == "unavailable"``) when neither path applies
-    to ``filter_name`` -- an unmapped filter is logged, never an error.
+    Returns ``(mag, mag_err, valid_mask, is_xp, source_label)``; ``is_xp``
+    flags the rows whose magnitude came from path (a). ``source_label`` is
+    ``gaia_xp_jplus``, ``gaia_gbrp_<transform>``, ``mixed``, or
+    ``unavailable`` (with ``mag`` ``None``) when neither path applies to
+    ``filter_name`` -- an unmapped filter is logged, never an error.
     """
+    n = len(gaia)
+    mag = np.full(n, np.nan)
+    err = np.full(n, np.nan)
+    is_xp = np.zeros(n, dtype=bool)
+    applied = False
+
     xp_band = profile.filter_gaia_xp.get(filter_name)
     if allow_xp and xp_band:
         ids = (
@@ -678,35 +755,40 @@ def resolve_reference_mags(
                 int(sid): (float(m), float(e))
                 for sid, m, e in zip(xp["source_id"], xp["xp_mag"], xp["xp_mag_err"], strict=True)
             }
-            mag = np.full(len(gaia), np.nan)
-            err = np.full(len(gaia), np.nan)
             for i, sid in enumerate(gaia["source_id"]):
                 pair = lookup.get(int(sid))
-                if pair is not None:
+                if pair is not None and np.isfinite(pair[0]):
                     mag[i], err[i] = pair
-            valid = np.isfinite(mag)
-            if np.any(valid):
-                return mag, err, valid, "gaia_xp_jplus"
-            logger.info(
-                "Gaia XP synthetic photometry returned no usable rows; "
-                "falling back to colour transform"
-            )
+                    is_xp[i] = True
+            applied = bool(is_xp.any())
 
     transform_name = profile.filter_gaia_transform.get(filter_name)
     if allow_transform and transform_name and transform_name in GAIA_TRANSFORMS:
         g_mag = np.asarray(gaia["phot_g_mean_mag"], dtype=float)
         bp = np.asarray(gaia["phot_bp_mean_mag"], dtype=float)
         rp = np.asarray(gaia["phot_rp_mean_mag"], dtype=float)
-        mag, valid = transform_mag(g_mag, bp - rp, transform_name)
-        err = np.full(len(gaia), GAIA_TRANSFORMS[transform_name].rms)
-        return mag, err, valid, f"gaia_gbrp_{transform_name}"
+        t_mag, t_valid = transform_mag(g_mag, bp - rp, transform_name)
+        use = t_valid & ~is_xp
+        mag[use] = t_mag[use]
+        err[use] = GAIA_TRANSFORMS[transform_name].rms
+        applied = True
 
-    logger.info(
-        "filter %r has no [instrument.filters.gaia_xp] or [gaia_transform] mapping; "
-        "absolute calibration unavailable",
-        filter_name,
-    )
-    return None, None, None, "unavailable"
+    if not applied:
+        logger.info(
+            "filter %r: neither Gaia XP synthetic photometry nor a colour transform is "
+            "available; absolute calibration unavailable",
+            filter_name,
+        )
+        return None, None, None, None, "unavailable"
+
+    valid = np.isfinite(mag)
+    if is_xp.any() and bool(is_xp[valid].all()):
+        label = "gaia_xp_jplus"
+    elif is_xp.any():
+        label = "mixed"
+    else:
+        label = f"gaia_gbrp_{transform_name}"
+    return mag, err, valid, is_xp, label
 
 
 # ---------------------------------------------------------------------------
@@ -927,6 +1009,8 @@ class ZeroPointModelFit:
     c0: float | None
     surface_coef: tuple[float, ...]
     surface_order: int
+    #: Boolean mask over the input stars: those kept by the clipping.
+    used: np.ndarray | None = field(default=None, compare=False)
 
 
 def _normalized_xy(
@@ -977,6 +1061,7 @@ def fit_zero_point_model(
     naxis1: int,
     naxis2: int,
     maxiters: int = 5,
+    color_c0: float | None = None,
 ) -> ZeroPointModelFit:
     """Iteratively sigma-clipped fit of ``diffs (= REFMAG - mag_ref) = a +
     b*(BP-RP - c0) + S(x,y)`` over one frame's reference-star sample.
@@ -998,7 +1083,8 @@ def fit_zero_point_model(
     it stops early once a pass keeps exactly the same points as the last, or
     after ``maxiters`` outer passes. ``rms`` is ``1.4826 * MAD`` of the final
     kept residuals about their own median, matching :func:`fit_zero_point`'s
-    idiom; ``err = rms / sqrt(n)``.
+    idiom; ``err = rms / sqrt(n)``.  ``color_c0`` pins the colour pivot (default:
+    the fit sample's median ``BP-RP``).
     """
     if surface_order not in (0, 1, 2):
         msg = f"surface_order must be 0, 1, or 2 (got {surface_order!r})"
@@ -1010,6 +1096,10 @@ def fit_zero_point_model(
 
     if not color_term and surface_order == 0:
         fit = fit_zero_point(diffs, sigma=sigma)
+        used = np.isfinite(diffs)
+        if used.any():
+            clipped = sigma_clip(diffs[used], sigma=sigma, maxiters=5, masked=True)
+            used[used] = ~np.ma.getmaskarray(clipped)
         return ZeroPointModelFit(
             zp=fit.zp,
             err=fit.err,
@@ -1019,6 +1109,7 @@ def fit_zero_point_model(
             c0=None,
             surface_coef=(),
             surface_order=0,
+            used=used,
         )
 
     good = np.isfinite(diffs) & np.isfinite(x) & np.isfinite(y)
@@ -1034,7 +1125,9 @@ def fit_zero_point_model(
 
     d = diffs[good]
     xs, ys = _normalized_xy(x[good], y[good], naxis1, naxis2)
-    c0 = float(np.median(bp_rp[good])) if color_term else None
+    c0 = None
+    if color_term:
+        c0 = float(np.median(bp_rp[good])) if color_c0 is None else float(color_c0)
 
     design_cols: list[np.ndarray] = [np.ones_like(d)]
     if color_term:
@@ -1072,6 +1165,8 @@ def fit_zero_point_model(
     a = float(coef[0])
     b = float(coef[1]) if color_term else None
     surface_coef = tuple(float(c) for c in coef[n_scalar_cols:]) if surface_order >= 1 else ()
+    used = np.zeros(good.shape, dtype=bool)
+    used[np.flatnonzero(good)[keep]] = True
 
     return ZeroPointModelFit(
         zp=a,
@@ -1082,6 +1177,7 @@ def fit_zero_point_model(
         c0=c0,
         surface_coef=surface_coef,
         surface_order=surface_order,
+        used=used,
     )
 
 
@@ -1209,13 +1305,27 @@ class GaiaZeroPoint:
     #: -- the SPZPRES header card. `spatial_range` (SPZPRNG) keeps its
     #: original, pre-model-removal meaning unchanged.
     spatial_range_resid: float | None = None
-    #: settings.photometry.gaia_zp_aperture_arcsec as configured (0.0 means
-    #: the fit used MAG_AUTO instead of a fixed aperture).
+    #: settings.photometry.gaia_zp_aperture_arcsec as configured: an aperture
+    #: DIAMETER, arcsec (0.0 means the fit used MAG_AUTO).
     aperture_arcsec: float | None = None
     color_coef: float | None = None
     color_c0: float | None = None
     surface_coef: tuple[float, ...] = ()
     surface_order: int = 0
+    #: Fit stars whose reference magnitude came from XP spectra (ZPNXP).
+    n_xp: int = 0
+    #: ZPMETH: gaia_xp, gaia_phot, mixed, or none (not calibrated).
+    method: str = "none"
+    #: Zero point of the PSF fluxes (ZPPSF, ZPPSFERR, ZPPSFN); None/0 when the table
+    #: has no PSF columns, ``calibrated`` is False or the PSF fit fails the same cuts.
+    zp_psf: float | None = None
+    zp_psf_err: float | None = None
+    zp_psf_n: int = 0
+    #: Colour term and spatial surface of the PSF fit (ZPPCOLB, ZPPCOLC0, ZPPSnn);
+    #: set together with ``zp_psf``.
+    color_psf_coef: float | None = None
+    color_psf_c0: float | None = None
+    surface_psf_coef: tuple[float, ...] = ()
 
 
 def header_cards(gzp: GaiaZeroPoint) -> list[tuple[str, Any, str]]:
@@ -1230,7 +1340,7 @@ def header_cards(gzp: GaiaZeroPoint) -> list[tuple[str, Any, str]]:
         (
             "ZPABSRMS",
             gzp.zp_rms if gzp.zp_rms is not None else "NONE",
-            "ZPABS fit RMS (1.4826*MAD) after the full colour+surface model, mag",
+            "ZPABS fit RMS (1.4826*MAD), full model, mag",
         ),
         ("ZPABSN", gzp.n, "reference stars used for ZPABS"),
         ("ZPABSSRC", gzp.source, "reference-magnitude source"),
@@ -1238,10 +1348,14 @@ def header_cards(gzp: GaiaZeroPoint) -> list[tuple[str, Any, str]]:
     ]
     if gzp.aperture_arcsec is not None:
         cards.append(
-            ("ZPAPER", gzp.aperture_arcsec, "ZPABS fit aperture radius, arcsec (0=MAG_AUTO)")
+            (
+                "ZPAPER",
+                gzp.aperture_arcsec or "AUTO",
+                "ZP aperture diameter, arcsec, or AUTO",
+            )
         )
     cards.append(("ZPSURFO", gzp.surface_order, "ZPABS spatial surface fit order (0=scalar)"))
-    if gzp.color_coef is not None:
+    if gzp.calibrated and gzp.color_coef is not None:
         cards.append(
             (
                 "ZPCOLB",
@@ -1334,27 +1448,27 @@ def _resolve_aperture_index(ps: PhotometrySettings) -> int | None:
     ``ps.gaia_zp_aperture_arcsec`` selects, or ``None`` when it is 0.0 (fit
     on ``MAG_AUTO`` instead -- back-compat with the pre-aperture-fit
     behaviour). Raises ``ValueError`` -- not degraded to "unavailable" --
-    when it is set to a radius absent from ``ps.aperture_radii_arcsec``:
+    when it is set to a diameter absent from ``ps.aperture_diameters_arcsec``:
     that is a configuration mistake, not a data-availability failure.
     """
     aperture = ps.gaia_zp_aperture_arcsec
     if aperture == 0.0:
         return None
     try:
-        return list(ps.aperture_radii_arcsec).index(aperture)
+        return list(ps.aperture_diameters_arcsec).index(aperture)
     except ValueError:
         msg = (
             f"photometry.gaia_zp_aperture_arcsec={aperture!r} is not one of "
-            f"aperture_radii_arcsec={ps.aperture_radii_arcsec!r} "
+            f"aperture_diameters_arcsec={ps.aperture_diameters_arcsec!r} "
             "(use 0 to fit on MAG_AUTO instead)"
         )
         raise ValueError(msg) from None
 
 
 def _reference_magnitude(table: Table, aper_idx: int | None) -> tuple[np.ndarray, np.ndarray]:
-    """``(mag, magerr)`` the Gaia ZP fit and ``MAG_CALIB``/``MAGERR_CALIB``
-    are built from: ``MAG_AUTO``/``MAGERR_AUTO`` when ``aper_idx`` is
-    ``None``, otherwise column ``aper_idx`` of ``MAG_APER``/``MAGERR_APER``
+    """``(mag, magerr)`` the Gaia ZP fit is made on:
+    ``MAG_AUTO``/``MAGERR_AUTO`` when ``aper_idx`` is ``None``, otherwise column
+    ``aper_idx`` of ``MAG_APER``/``MAGERR_APER``
     (:func:`_resolve_aperture_index`)."""
     if aper_idx is None:
         return (
@@ -1380,7 +1494,7 @@ def _model_prediction(
 ) -> np.ndarray:
     """``a + S(x,y) + b*(BP-RP - c0)`` for every star in ``(x, y[, bp_rp])``
     -- the per-star correction :func:`calibrate_frame` adds to ``mag_ref``
-    for ``MAG_CALIB``/``MAG_APER_CAL``. A star with a non-finite ``bp_rp``
+    for ``MAG_CALIB``/``MAG_APER_CAL``/``MAG_PSF_CAL``. A star with a non-finite ``bp_rp``
     (no Gaia colour) contributes 0 for the colour term rather than being
     dropped, unlike the fit itself (:func:`fit_zero_point_model`)."""
     pred = np.full(x.shape, model.zp if model.zp is not None else 0.0, dtype=float)
@@ -1414,13 +1528,26 @@ def calibrate_frame(
 
     Returns ``(GaiaZeroPoint, table)`` where ``table`` is a copy of the
     input CATALOG table with ``REFMAG``/``REFMAGERR``/``GAIA_SOURCE_ID``/
-    ``GAIA_SEP_ARCSEC`` added for every cross-matched source, plus
-    ``MAG_CALIB``/``MAGERR_CALIB``/``MAG_APER_CAL``/``MAGERR_APER_CAL``
+    ``GAIA_SEP_ARCSEC`` added for every cross-matched source (``GAIA_SOURCE_ID``
+    is -1 for the others; the match is against the quality-filtered,
+    ``G < gaia_gmax`` stars), plus
+    ``MAG_CALIB``/``MAGERR_CALIB``/``MAG_APER_CAL``/``MAGERR_APER_CAL``/
+    ``ZPSRC``/``BP_RP_ZP``
     only when ``GaiaZeroPoint.calibrated`` is True -- never added at all
     otherwise, so :func:`robo43.products.catalog.build_catalog_hdu`'s own
     zp-required-for-MAG_CALIB guard (which only requires ``zp`` to be
     non-``None``) is honoured a fortiori. Never
     modifies any input column in place.
+
+    A table with ``MAG_PSF``/``MAGERR_PSF``/``FLAGS_PSF`` also gets the PSF zero
+    point: the same fit (same reference stars minus those with a
+    ``PSF_BAD_BITS`` flag, same model, cuts and colour pivot) on ``MAG_PSF``,
+    and ``MAG_PSF_CAL``/``MAGERR_PSF_CAL``/``ZPSRC_PSF`` when it passes.
+
+    ``ZPSRC``/``ZPSRC_PSF`` is the total zero point applied to each source
+    (``MAG_*_CAL = ZPSRC - 2.5 log10(FLUX_*)``) and ``BP_RP_ZP`` the Gaia colour
+    the colour term used (NaN: none, the term is 0). ``MAG_CALIB`` is the
+    calibrated ``MAG_AUTO``, whichever magnitude the fit was made on.
     """
     ps = settings.photometry
     aper_idx = _resolve_aperture_index(ps)
@@ -1492,10 +1619,19 @@ def calibrate_frame(
     if len(cat_idx) == 0:
         return unavailable, out
 
+    # Identity of every cross-match, whether or not it has a reference magnitude.
+    n_rows = len(out)
+    gaia_id_col = np.full(n_rows, -1, dtype=np.int64)
+    sep_col = np.full(n_rows, np.nan, dtype=np.float32)
+    gaia_id_col[cat_idx] = np.asarray(gaia_epoch["source_id"], dtype=np.int64)[gaia_idx]
+    sep_col[cat_idx] = sep_arcsec
+    out["GAIA_SOURCE_ID"] = gaia_id_col
+    out["GAIA_SEP_ARCSEC"] = sep_col
+
     xp_source_ids = _brightest_xp_candidates(
         out, gaia_epoch, cat_idx, gaia_idx, max_stars=ps.gaia_xp_max_stars
     )
-    ref_mag, ref_mag_err, ref_valid, source_label = resolve_reference_mags(
+    ref_mag, ref_mag_err, ref_valid, ref_is_xp, source_label = resolve_reference_mags(
         gaia_epoch,
         filter_name=filter_name,
         profile=profile,
@@ -1509,7 +1645,7 @@ def calibrate_frame(
         return unavailable, out
 
     keep = ref_valid[gaia_idx]
-    cat_idx, gaia_idx, sep_arcsec = cat_idx[keep], gaia_idx[keep], sep_arcsec[keep]
+    cat_idx, gaia_idx = cat_idx[keep], gaia_idx[keep]
     if len(cat_idx) == 0:
         return GaiaZeroPoint(
             zp=None,
@@ -1523,24 +1659,17 @@ def calibrate_frame(
             surface_order=ps.gaia_zp_surface_order,
         ), out
 
-    # REFMAG/REFMAGERR/GAIA_SOURCE_ID/GAIA_SEP_ARCSEC: every cross-matched
-    # source, independent of whether it also passes the stricter cuts used
-    # for the ZP fit itself below -- useful for photometric-consistency
-    # checks even on a frame whose ZP fit was rejected.
-    n_rows = len(out)
+    # REFMAG/REFMAGERR: every cross-matched source with a reference magnitude,
+    # independent of whether it also passes the stricter cuts used for the ZP
+    # fit itself below -- useful for photometric-consistency checks even on a
+    # frame whose ZP fit was rejected.
     refmag_col = np.full(n_rows, np.nan, dtype=np.float32)
     refmagerr_col = np.full(n_rows, np.nan, dtype=np.float32)
-    gaia_id_col = np.zeros(n_rows, dtype=np.int64)
-    sep_col = np.full(n_rows, np.nan, dtype=np.float32)
-    for ci, gi, sep in zip(cat_idx, gaia_idx, sep_arcsec, strict=True):
-        refmag_col[ci] = ref_mag[gi]
-        refmagerr_col[ci] = ref_mag_err[gi]
-        gaia_id_col[ci] = int(gaia_epoch["source_id"][gi])
-        sep_col[ci] = sep
+    refmag_col[cat_idx] = ref_mag[gaia_idx]
+    refmagerr_col[cat_idx] = ref_mag_err[gaia_idx]
     out["REFMAG"] = refmag_col
     out["REFMAGERR"] = refmagerr_col
-    out["GAIA_SOURCE_ID"] = gaia_id_col
-    out["GAIA_SEP_ARCSEC"] = sep_col
+    xp_ids = {int(v) for v in np.asarray(gaia_epoch["source_id"])[ref_is_xp]}
 
     # The zero point itself uses only the stricter reference-star subset
     # (unsaturated/isolated/FLAGS==0 -- quality.reference_sample) that also
@@ -1628,6 +1757,16 @@ def calibrate_frame(
         and model.rms is not None
         and model.rms <= ps.zp_rms_max
     )
+    used = model.used if model.used is not None else np.zeros(len(clean), dtype=bool)
+    n_xp = sum(int(sid) in xp_ids for sid in clean_gaia_id[used])
+    if not calibrated:
+        method = "none"
+    elif n_xp == model.n:
+        method = "gaia_xp"
+    elif n_xp == 0:
+        method = "gaia_phot"
+    else:
+        method = "mixed"
 
     offset = model.zp
     tile_offsets: dict[int, float] = {}
@@ -1677,6 +1816,8 @@ def calibrate_frame(
         color_c0=model.c0,
         surface_coef=model.surface_coef,
         surface_order=ps.gaia_zp_surface_order,
+        n_xp=n_xp,
+        method=method,
     )
 
     if gzp.calibrated:
@@ -1699,14 +1840,74 @@ def calibrate_frame(
             naxis2=naxis2,
             color_term=ps.gaia_zp_color_term,
         )
-        base_mag, base_magerr = _reference_magnitude(out, aper_idx)
-        out["MAG_CALIB"] = (base_mag + corr).astype(np.float32)
-        out["MAGERR_CALIB"] = np.sqrt(base_magerr**2 + zp_err**2).astype(np.float32)
+        # corr is relative to MAG_* (which carry instrumental_zp); ZPSRC is the
+        # same correction as a zero point of the fluxes.
+        out["ZPSRC"] = (corr + ps.instrumental_zp).astype(np.float32)
+        out["BP_RP_ZP"] = np.where(
+            model.color_coef is not None, out_bp_rp, np.nan
+        ).astype(np.float32)
+        auto_mag = np.asarray(out["MAG_AUTO"], dtype=float)
+        auto_magerr = np.asarray(out["MAGERR_AUTO"], dtype=float)
+        out["MAG_CALIB"] = (auto_mag + corr).astype(np.float32)
+        out["MAGERR_CALIB"] = np.sqrt(auto_magerr**2 + zp_err**2).astype(np.float32)
         if "MAG_APER" in out.colnames:
             mag_aper = np.asarray(out["MAG_APER"], dtype=float)
             magerr_aper = np.asarray(out["MAGERR_APER"], dtype=float)
             corr_b = corr[:, None] if mag_aper.ndim == 2 else corr
             out["MAG_APER_CAL"] = (mag_aper + corr_b).astype(np.float32)
             out["MAGERR_APER_CAL"] = np.sqrt(magerr_aper**2 + zp_err**2).astype(np.float32)
+
+        if "MAG_PSF" in out.colnames:
+            usable = (np.asarray(clean["FLAGS_PSF"], dtype=np.int64) & PSF_BAD_BITS) == 0
+            psf_diffs = np.asarray(clean["REFMAG"], dtype=float) - np.asarray(
+                clean["MAG_PSF"], dtype=float
+            )
+            psf_model = fit_zero_point_model(
+                x,
+                y,
+                np.where(usable, psf_diffs, np.nan),
+                clean_bp_rp if ps.gaia_zp_color_term else None,
+                sigma=ps.zp_sigma_clip,
+                color_term=ps.gaia_zp_color_term,
+                surface_order=ps.gaia_zp_surface_order,
+                naxis1=naxis1,
+                naxis2=naxis2,
+                color_c0=model.c0,
+            )
+            if (
+                psf_model.zp is not None
+                and psf_model.n >= ps.zp_min_stars
+                and psf_model.rms is not None
+                and psf_model.rms <= ps.zp_rms_max
+            ):
+                gzp.zp_psf = psf_model.zp + ps.instrumental_zp
+                gzp.zp_psf_err = psf_model.err
+                gzp.zp_psf_n = psf_model.n
+                gzp.color_psf_coef = psf_model.color_coef
+                gzp.color_psf_c0 = psf_model.c0
+                gzp.surface_psf_coef = psf_model.surface_coef
+                psf_corr = _model_prediction(
+                    out_x,
+                    out_y,
+                    out_bp_rp,
+                    psf_model,
+                    naxis1=naxis1,
+                    naxis2=naxis2,
+                    color_term=ps.gaia_zp_color_term,
+                )
+                out["ZPSRC_PSF"] = (psf_corr + ps.instrumental_zp).astype(np.float32)
+                psf_err = np.asarray(out["MAGERR_PSF"], dtype=float)
+                out["MAG_PSF_CAL"] = (
+                    np.asarray(out["MAG_PSF"], dtype=float) + psf_corr
+                ).astype(np.float32)
+                out["MAGERR_PSF_CAL"] = np.sqrt(psf_err**2 + (psf_model.err or 0.0) ** 2).astype(
+                    np.float32
+                )
+            elif usable.any():
+                logger.info(
+                    "PSF zero point rejected: %d star(s), rms %s",
+                    psf_model.n,
+                    psf_model.rms,
+                )
 
     return gzp, out
