@@ -268,7 +268,7 @@ def test_pixel_read_error_sets_its_bit(night, monkeypatch):
     def broken(*_args, **_kwargs):
         raise OSError("truncated")
 
-    monkeypatch.setattr("robo43.io.fits_io.read_image", broken)
+    monkeypatch.setattr("robo43.io.fits_io.read_image_peak", broken)
     assert _reduce(raw, out, "--no-overscan") == 0
     row = _rows(out)["a.fits"]
     assert int(row["failflag"]) == FailFlag.PIXELS_UNREADABLE and row["product_path"] == ""

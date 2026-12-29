@@ -47,6 +47,9 @@ _KNOWN_INSTRUMENT_KEYS = {
     "trust_header_wcs",
     "calib",
     "readout_mode_rule",
+    "readout_mode_keywords",
+    "gain_keyword",
+    "read_noise_keyword",
     "tile_gain_pattern",
     "layout",
     "filters",
@@ -67,6 +70,10 @@ class InstrumentLayout:
     overscan: str | None = None
     trim: str | None = None
     flip_y: bool = False
+    # False for a detector with no overscan/prescan at all: the runtime
+    # overscan detection is then not run (it could mistake a vignetted edge for
+    # overscan and trim it).
+    detect_overscan: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,18 +112,32 @@ class InstrumentCalibOptions:
       target is replaced by the existing master of that filter closest in
       time (see :func:`robo43.calib.pool.find_nearest_master_flat`); without
       it a short pool is built as-is.
+      With ``flat_pool_level_check`` (default true) the symmetric pool reads a
+      central subsample of each candidate raw flat and does not count frames
+      outside the master builder's level cut towards the target (see
+      :mod:`robo43.calib.pool`).
 
     In both, only frames matching the science frames' camera configuration
     (readout mode, gain setting, binning, frame shape) and, for flats, the
     filter are counted.
+
+    ``split_by_config = true`` is for an instrument that changes camera
+    configuration (amplifier, gain, binning, frame size) within a night:
+    ``robo43 reduce`` then processes each configuration of the science frames
+    separately, with its own masters in ``<calibdir>/cfg_<configuration>/``,
+    so calibrations are never mixed or applied across configurations. In a
+    configuration without any bias frame the darks are not used either (they
+    still hold the bias pedestal and must not be scaled).
     """
 
+    split_by_config: bool = False
     flat_pool: bool = False
     flat_pool_min_nights: int = 10
     flat_pool_max_nights: int = 20
     flat_pool_target_frames: int = 20
     flat_pool_window_nights: int = 0
     flat_master_roots: tuple[str, ...] = ()
+    flat_pool_level_check: bool = True
     bias_pool: bool = False
     bias_pool_window_nights: int = 10
     bias_pool_target_frames: int = 20
@@ -215,6 +236,16 @@ class InstrumentProfile:
     # per-tile gains K_run * p_t instead of the noisy per-tile PTC values.
     # Empty (the default) means every group keeps its per-tile PTC gains.
     tile_gain_pattern: dict[str, tuple[float, ...]] = field(default_factory=dict)
+    # Header cards whose values, joined with "/", name the readout mode (for a
+    # camera whose amplifier is described by several cards). Empty (the
+    # default) keeps the header-alias / readout_mode_rule behaviour.
+    readout_mode_keywords: tuple[str, ...] = ()
+    # Header cards holding a physical gain (e-/ADU) and read noise (e-). When
+    # both are set they are used instead of the runtime photon-transfer
+    # measurement (unless settings.calib.gain_from_header is false). None (the
+    # default) for every camera whose GAIN card is only a setting index.
+    gain_keyword: str | None = None
+    read_noise_keyword: str | None = None
 
     def canonical_filter(self, raw: str | None) -> str | None:
         """Map a raw ``FILTER`` header value onto its canonical name."""
@@ -519,12 +550,14 @@ def _profile_from_toml_dict(
 
     raw_calib = instrument.get("calib", {})
     calib_options = InstrumentCalibOptions(
+        split_by_config=bool(raw_calib.get("split_by_config", False)),
         flat_pool=bool(raw_calib.get("flat_pool", False)),
         flat_pool_min_nights=int(raw_calib.get("flat_pool_min_nights", 10)),
         flat_pool_max_nights=int(raw_calib.get("flat_pool_max_nights", 20)),
         flat_pool_target_frames=int(raw_calib.get("flat_pool_target_frames", 20)),
         flat_pool_window_nights=int(raw_calib.get("flat_pool_window_nights", 0)),
         flat_master_roots=tuple(str(r) for r in raw_calib.get("flat_master_roots", ())),
+        flat_pool_level_check=bool(raw_calib.get("flat_pool_level_check", True)),
         bias_pool=bool(raw_calib.get("bias_pool", False)),
         bias_pool_window_nights=int(raw_calib.get("bias_pool_window_nights", 10)),
         bias_pool_target_frames=int(raw_calib.get("bias_pool_target_frames", 20)),
@@ -558,7 +591,22 @@ def _profile_from_toml_dict(
         overscan=raw_layout.get("overscan"),
         trim=raw_layout.get("trim"),
         flip_y=raw_layout.get("flip_y", False),
+        detect_overscan=bool(raw_layout.get("detect_overscan", True)),
     )
+
+    raw_mode_keywords = instrument.get("readout_mode_keywords", [])
+    if not isinstance(raw_mode_keywords, list) or not all(
+        isinstance(k, str) and k for k in raw_mode_keywords
+    ):
+        msg = f"{path_for_errors}: readout_mode_keywords must be a list of header keywords"
+        raise ConfigError(msg)
+    header_keywords: dict[str, str | None] = {}
+    for key in ("gain_keyword", "read_noise_keyword"):
+        value = instrument.get(key)
+        if value is not None and not (isinstance(value, str) and value):
+            msg = f"{path_for_errors}: {key} must be a header keyword, got {value!r}"
+            raise ConfigError(msg)
+        header_keywords[key] = value
 
     tile_gain_pattern = (
         _parse_tile_gain_pattern(
@@ -623,6 +671,9 @@ def _profile_from_toml_dict(
         version=str(version),
         source=source,
         tile_gain_pattern=tile_gain_pattern,
+        readout_mode_keywords=tuple(raw_mode_keywords),
+        gain_keyword=header_keywords["gain_keyword"],
+        read_noise_keyword=header_keywords["read_noise_keyword"],
     )
 
 

@@ -14,6 +14,7 @@ import contextlib
 import csv
 import logging
 import multiprocessing
+import re
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
 from datetime import date
@@ -23,13 +24,20 @@ from typing import TYPE_CHECKING, Any
 from robo43.calib.bias import build_master_bias, select_frames
 from robo43.calib.dark import build_master_darks
 from robo43.calib.fallback import (
+    CameraConfig,
+    camera_config_key,
     collect_fallback_frames,
     dominant_camera_config,
     parse_night_dirname,
     pool_flat_frames,
 )
 from robo43.calib.flat import build_master_flats, group_flats_by_filter
-from robo43.calib.gain import DEFAULT_GAIN_MEASUREMENTS_NAME, GainMeasurementSet, measure_gain
+from robo43.calib.gain import (
+    DEFAULT_GAIN_MEASUREMENTS_NAME,
+    GainMeasurementSet,
+    header_gain_measurements,
+    measure_gain,
+)
 from robo43.calib.masks import MaskSet, build_mask, read_cold_pixel_masks
 from robo43.calib.master import MasterFrame
 from robo43.calib.overscan import detect_overscan
@@ -51,7 +59,12 @@ from robo43.io.fits_io import iter_fits_files, raw_file_name, read_header
 from robo43.io.headers import read_meta
 from robo43.io.validate import OverrideSet
 from robo43.logging_setup import log_listener, worker_log_config
-from robo43.memory import STAGE_BYTES_PER_PIXEL, log_peak_rss_summary, release_memory, safe_worker_count
+from robo43.memory import (
+    STAGE_BYTES_PER_PIXEL,
+    log_peak_rss_summary,
+    release_memory,
+    safe_worker_count,
+)
 from robo43.products.failflag import FailFlag
 from robo43.products.versioning import archive_catalog, new_uuid, read_uuid, write_versioned
 from robo43.reduce.changelog import append_change_log
@@ -170,6 +183,37 @@ _worker_profile: InstrumentProfile | None = None
 _worker_overscan: OverscanGeometry | None = None
 _worker_outdir: Path | None = None
 _worker_changelog_lock: Any = None
+_worker_calib_subdir: str | None = None
+
+#: Prefix of the per-configuration master directories inside calibdir (profiles
+#: with ``[instrument.calib] split_by_config``).
+_CONFIG_DIR_PREFIX = "cfg_"
+
+
+def _config_label(config: CameraConfig) -> str:
+    """Directory name for one camera configuration's masters."""
+    readout_mode, gain_setting, binning, naxis1, naxis2 = config
+    gain = "NA" if gain_setting is None else f"{gain_setting:g}"
+    text = f"{readout_mode or 'UNKNOWN'}_g{gain}_b{binning or 1}_{naxis1}x{naxis2}"
+    return _CONFIG_DIR_PREFIX + re.sub(r"[^A-Za-z0-9._-]+", "-", text)
+
+
+def _config_groups(metas: list[FrameMeta]) -> list[tuple[str, list[FrameMeta]]]:
+    """``(label, frames)`` for every camera configuration of the science frames
+    (of all frames in a calibration-only run); a configuration's frames are its
+    science and calibration frames. Calibrations of other configurations are
+    left out."""
+    science = select_frames(metas, "science")
+    configs = dict.fromkeys(camera_config_key(m) for m in (science or metas))
+    return [
+        (_config_label(config), [m for m in metas if camera_config_key(m) == config])
+        for config in configs
+    ]
+
+
+def _calib_subdir(calibdir_path: Path) -> str | None:
+    name = calibdir_path.name
+    return name if name.startswith(_CONFIG_DIR_PREFIX) else None
 
 
 def _init_science_worker(
@@ -204,9 +248,10 @@ def _init_science_worker(
     read or written, so mostly page-cache-warm) instead of once.
     """
     global _worker_calib, _worker_settings, _worker_profile
-    global _worker_overscan, _worker_outdir, _worker_changelog_lock
+    global _worker_overscan, _worker_outdir, _worker_changelog_lock, _worker_calib_subdir
 
     worker_log_config(log_queue, loglevel)
+    _worker_calib_subdir = _calib_subdir(calibdir_path)
     _worker_calib = CalibrationSet.load(
         calibdir_path, settings=settings, profile=profile, filters=filters
     )
@@ -342,6 +387,9 @@ def reduce_frame_worker(sci_meta: FrameMeta) -> tuple[dict[str, Any], int]:
             profile=profile,
             overscan=overscan_geometry,
         )
+
+        if _worker_calib_subdir is not None:
+            product.header["CALSUB"] = _worker_calib_subdir
 
         # Determine output filename
         proc_path = outdir_path / proc_filename(sci_meta.path)
@@ -537,6 +585,45 @@ def _reduce(args: argparse.Namespace, ledger: _RunLedger) -> int:
         frame_type_counts[frame_type] = frame_type_counts.get(frame_type, 0) + 1
     logger.info("frame inventory: %s", frame_type_counts)
 
+    statuses = ledger.rows
+    groups = _config_groups(metas) if profile.calib.split_by_config else []
+    if not groups:
+        return _reduce_metas(
+            args, settings, profile, metas, calibdir_path, outdir_path,
+            night_dir, current_night, statuses, ledger,
+        )
+    return_code = 0
+    for label, group in groups:
+        logger.info("=== camera configuration %s: %d frame(s) ===", label, len(group))
+        return_code = max(
+            return_code,
+            _reduce_metas(
+                args, settings, profile, group, calibdir_path / label, outdir_path,
+                night_dir, current_night, statuses, ledger,
+            ),
+        )
+    return return_code
+
+
+def _reduce_metas(
+    args: argparse.Namespace,
+    settings: Settings,
+    profile: InstrumentProfile,
+    metas: list[FrameMeta],
+    calibdir_path: Path,
+    outdir_path: Path,
+    night_dir: Path | None,
+    current_night: date | None,
+    statuses: list[dict[str, Any]],
+    ledger: _RunLedger,
+) -> int:
+    """Build the masters for ``metas`` in ``calibdir_path`` and reduce its
+    science frames. Status rows are appended to ``statuses`` (``ledger.rows``)
+    and the CSV is written with all of them."""
+    # A configuration group starts in calibration: its frames left without a row
+    # failed in calibration setup, even when an earlier group got past it.
+    ledger.flag = FailFlag.CALIB_SETUP_FAILED
+    ledger.error = "calibration setup failed (see the reduce log)"
     # Multi-night calibration fallback (T80S): when this run's night is
     # missing bias, dark, or flat (per filter) frames entirely, search
     # strictly earlier sibling YYYYMMDD night directories for matching raw
@@ -860,6 +947,21 @@ def _reduce(args: argparse.Namespace, ledger: _RunLedger) -> int:
                         settings.calib.fallback_max_nights_flat,
                     )
 
+    # A dark without a master bias keeps the bias pedestal, which scaling to
+    # another exposure time would multiply: with per-configuration masters,
+    # drop the darks of a configuration that has no bias.
+    if (
+        profile.calib.split_by_config
+        and select_frames(metas, "dark")
+        and not select_frames(metas, "bias")
+    ):
+        logger.warning(
+            "%s: dark frames but no bias frame in this camera configuration; "
+            "not using the darks",
+            calibdir_path.name,
+        )
+        metas = [m for m in metas if m.frame_type != "dark"]
+
     # Only bias frames of one readout mode may be combined into the master bias
     # (and, per group, measured for gain): explicit inputs and borrowed frames
     # of another mode than the science frames' are dropped with a WARNING; a
@@ -873,7 +975,7 @@ def _reduce(args: argparse.Namespace, ledger: _RunLedger) -> int:
 
     # Overscan detection
     overscan_geometry = None
-    if not args.no_overscan:
+    if not args.no_overscan and profile.layout.detect_overscan:
         try:
             overscan_geometry = detect_overscan(
                 metas,
@@ -1013,7 +1115,21 @@ def _reduce(args: argparse.Namespace, ledger: _RunLedger) -> int:
     # flats/biases at that GAIN setting) is absent from the set entirely --
     # reduce_frame() then reduces frames in that group in ADU.
     gain_file = calibdir_path / DEFAULT_GAIN_MEASUREMENTS_NAME
-    if gain_file.exists():
+    if profile.gain_keyword and settings.calib.gain_from_header:
+        # Physical values from the raw headers (all frames, science included);
+        # cached groups of other frames in the same calibdir are kept.
+        cached = GainMeasurementSet.read(gain_file)
+        from_header = header_gain_measurements(metas, profile)
+        gain_measurements = GainMeasurementSet(
+            {**cached.measurements, **from_header.measurements},
+            {
+                key: tiles
+                for key, tiles in cached.tile_measurements.items()
+                if key not in from_header.measurements
+            },
+        )
+        gain_measurements.write(gain_file)
+    elif gain_file.exists():
         logger.info("%s exists, loading cached gain measurements", gain_file.name)
         gain_measurements = GainMeasurementSet.read(gain_file)
     else:
@@ -1308,13 +1424,12 @@ def _reduce(args: argparse.Namespace, ledger: _RunLedger) -> int:
     # From here on a frame left without a row failed in reduction, not in calibration.
     ledger.flag = FailFlag.REDUCTION_EXCEPTION
     ledger.error = "reduction stopped before this frame was recorded"
-    statuses: list = ledger.rows
     n_success = 0
     n_degraded = 0
     n_failed = 0
 
     global _worker_calib, _worker_settings, _worker_profile
-    global _worker_overscan, _worker_outdir, _worker_changelog_lock
+    global _worker_overscan, _worker_outdir, _worker_changelog_lock, _worker_calib_subdir
 
     if science_metas_valid:
         nprocs_requested = max(1, settings.runtime.nprocs)
@@ -1398,6 +1513,7 @@ def _reduce(args: argparse.Namespace, ledger: _RunLedger) -> int:
             _worker_overscan = overscan_geometry
             _worker_outdir = outdir_path
             _worker_changelog_lock = contextlib.nullcontext()
+            _worker_calib_subdir = _calib_subdir(calibdir_path)
             for frame_index, sci_meta in enumerate(science_metas_valid):
                 row, proc_code = reduce_frame_worker(sci_meta)
                 statuses.append(row)

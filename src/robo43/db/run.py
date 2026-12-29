@@ -52,7 +52,7 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
-STAGES: tuple[str, ...] = ("reduce", "astrometry", "photometry")
+STAGES: tuple[str, ...] = ("reduce", "astrometry", "photometry", "polarimetry")
 UNKNOWN_NIGHT = "unknown"
 #: The status tables a stage makes stale: a reduction invalidates those of the later stages.
 _STALE_TABLES: dict[str, tuple[str, ...]] = {
@@ -109,6 +109,9 @@ def _stage_command(
         products = [p for p in products if p.is_file()]
     if not products:
         return None
+    if stage == "polarimetry":
+        # Writes new files under <outdir>/polarimetry/; the products stay as they are.
+        return [*command, "--outdir", str(outdir), *map(str, products)]
     command.append("--in-place")
     if stage == "astrometry" and rms_max is not None:
         command += ["--rms-max", str(rms_max)]

@@ -118,6 +118,27 @@ gaia_zp_color_term = true
 # detector (x, y), 2 = a full quadratic surface.
 gaia_zp_surface_order = 1
 
+[polarimetry]
+# Lengths in _px are unbinned pixels, divided by the binning of the frames
+# (beam_tol_px excepted).  See PolarimetrySettings.
+min_positions = 4
+max_gap_s = 600.0
+beam_min_sep_px = 20.0
+beam_max_sep_px = 150.0
+beam_tol_px = 2.0
+beam_flux_ratio = [0.5, 2.0]
+aperture_radii_px = [3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 10.0, 12.0, 14.0, 16.0]
+sky_annulus_px = [20.0, 30.0]
+retarder_cam1 = "half"
+e_beam = "upper"
+theta0_deg = 0.0
+theta_sign = 1
+q_inst = 0.0
+u_inst = 0.0
+detect_threshold_sigma = 5.0
+min_pairs_sparse = 1
+target_radius_px = 150.0
+
 [forced]
 # Fixed-centroid ("forced") aperture photometry, `robo43 forced`
 # (robo43.photometry.forced). Not part of the PIPECFG hash.
@@ -180,6 +201,9 @@ overscan_detect = true
 overscan_bias_tol_frac = 0.10
 overscan_min_line_frac = 0.0015
 apply_gain = true
+# Profiles that name gain/read-noise header cards (cam1) use them instead of
+# measuring the gain; false measures it by photon transfer.
+gain_from_header = true
 nonlinearity_correct = false
 separate_dome_and_sky_flats = true
 

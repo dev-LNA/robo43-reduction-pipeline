@@ -156,10 +156,10 @@ def reduce_frame(
     header_cards: list[tuple[str, Any, str]] = []
 
     # Start with the raw frame
-    from robo43.io.fits_io import raw_file_name, read_image
+    from robo43.io.fits_io import raw_file_name, read_image_peak
 
     try:
-        data, raw_header = read_image(meta.path, profile)
+        data, raw_header, peak = read_image_peak(meta.path, profile)
     except Exception as e:
         logger.error("failed to read raw frame %s: %s", meta.path, e)
         # The caller's exception handler records the frame; tell it which bit applies.
@@ -176,16 +176,22 @@ def reduce_frame(
     # determines whether overscan/trim actually changed the data's shape,
     # so both masks stay pixel-aligned with the (possibly trimmed/stitched)
     # science data. ``None`` when the profile has no threshold configured.
+    # For a collapsed kinetics cube the test is on the maximum over the planes:
+    # a pixel saturated in any plane is flagged even though its mean is lower.
+    level = data if peak is None else peak
     raw_saturated = (
-        saturation_mask(data, profile.saturation_adu)
+        saturation_mask(level, profile.saturation_adu)
         if profile.saturation_adu is not None
         else None
     )
     raw_nonlinear = (
-        nonlinearity_mask(data, profile.nonlinearity_adu)
+        nonlinearity_mask(level, profile.nonlinearity_adu)
         if profile.nonlinearity_adu is not None
         else None
     )
+    # Number of exposures averaged into this frame (1 for an ordinary image):
+    # both the read-noise and the photon variance of the mean scale as 1/N.
+    n_planes = max(1, int(raw_header.get("NCOLLAPS", 1) or 1))
 
     # Gain: looked up once, from the night's runtime PTC measurement (see
     # robo43.calib.gain) for this frame's own (readout_mode, gain_setting,
@@ -391,6 +397,16 @@ def reduce_frame(
                 read_noise_map[row_sl, col_sl] = tm.read_noise_e
     elif gain is not None:
         gain_map[:] = gain
+    if n_planes > 1:
+        read_noise_map /= np.sqrt(n_planes)
+        if read_noise_e is not None:
+            header_cards.append(
+                (
+                    "RNEFF",
+                    float(read_noise_e / np.sqrt(n_planes)),
+                    "read noise of the collapsed frame (e-)",
+                )
+            )
 
     if settings.calib.apply_gain:
         if gain is None:
@@ -539,7 +555,15 @@ def reduce_frame(
     # must both match that unit or astroscrappy's internal noise/saturation
     # model is built in the wrong units (see detect_cosmics's docstring).
     cr_cards: list[tuple[str, Any, str]] = []
-    if settings.calib.cosmic_ray_rejection:
+    if settings.calib.cosmic_ray_rejection and n_planes > 1:
+        # A collapsed kinetics cube is not L.A.Cosmic-filtered: a hit is
+        # already diluted N times by the mean, and on such high-S/N data the
+        # algorithm flags and replaces the cores of bright stars.
+        steps_skipped.append("cosmics")
+        cr_cards = [
+            ("CRREJ", False, "cosmic-ray rejection applied"),
+        ]
+    elif settings.calib.cosmic_ray_rejection:
         if gain is None:
             # No runtime PTC measurement for this frame's group (e.g. no
             # flats/biases at this readout/gain-setting/binning combination):
@@ -622,6 +646,8 @@ def reduce_frame(
     # For electrons: poisson(signal_e) has variance = signal_e
     with np.errstate(invalid="ignore"):
         photon_var = np.maximum(data, 0.0)  # Avoid negative variance from cosmic rays
+    if n_planes > 1:
+        photon_var = photon_var / n_planes  # variance of a mean of N exposures
     variance += photon_var
 
     # Convert variance to 1-sigma
