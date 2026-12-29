@@ -60,6 +60,9 @@ class PsfStage:
     #: CatalogMetrics field -> value (only ``psf_soft`` when the PSF failed).
     metrics: dict[str, Any]
     failed: bool
+    #: Encircled energy of the model (field centre) within each aperture, NaN for one
+    #: larger than the model; empty without a model.
+    encircled_energy: tuple[float, ...] = ()
 
 
 def psf_tools_missing() -> str | None:
@@ -148,7 +151,13 @@ def _fit(
     metrics = {
         _CARD_FIELDS[key]: value for key, value, _ in model.header_cards(result.half_size)
     }
-    return PsfStage(_with_columns(table, columns), metrics, False)
+    energy = tuple(
+        float(model.encircled_energy(d / 2.0 / scale))
+        if d / 2.0 / scale <= model.half_size
+        else float("nan")
+        for d in diameters
+    )
+    return PsfStage(_with_columns(table, columns), metrics, False, energy)
 
 
 def measure_psf(

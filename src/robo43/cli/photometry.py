@@ -9,7 +9,8 @@ and the ``ZP*``/``APER*`` cards into the product, plus ``<raw stem>_cat.fits``
 the product but gets no catalogue file (status ``skipped``).  With
 ``photometry.psf`` (the default) each frame also gets PSF photometry
 (:mod:`robo43.photometry.psf_stage`); its failure sets FAILFLAG bit 20 and keeps
-the aperture catalogue.  By default nothing is
+the aperture catalogue.  The aperture correction (:mod:`robo43.photometry.apcor`)
+goes into the ``APCOR*`` cards only; no column includes it.  By default nothing is
 modified in place: a measured copy is written under ``--outdir`` (or a sibling
 ``photometry`` directory next to the input), and only ``--in-place`` overwrites the
 input itself.  A per-input ``photometry_status.csv`` (status, FAILFLAG bits 17-20,
@@ -52,6 +53,7 @@ from robo43.memory import (
     safe_worker_count,
 )
 from robo43.photometry import gaia_zp
+from robo43.photometry.apcor import aperture_correction
 from robo43.photometry.catalog import measure_sources, pixel_scale_arcsec
 from robo43.photometry.psf_stage import (
     PSF_COLUMNS,
@@ -465,6 +467,18 @@ def _process_one(
             if psf is not None and not psf.failed:
                 flag_psf_failures(table)
             result = dataclasses.replace(result, table=table)
+
+            # After the calibration, which adds the Gaia matches.  Instrumental, so it is
+            # recorded for uncalibrated frames too.
+            apcor = aperture_correction(
+                table, diameters=diameters, reference=ps.gaia_zp_aperture_arcsec,
+                scale=scale, min_stars=ps.apcor_min_stars, sigma=ps.zp_sigma_clip,
+                psf_energy=psf.encircled_energy if psf is not None else (),
+            )
+            metrics.apcor = apcor.values or None
+            metrics.apcor_err = apcor.errors or None
+            metrics.apcor_n = apcor.n
+            metrics.apcor_meth = apcor.method
 
             flag = 0
             if solved:

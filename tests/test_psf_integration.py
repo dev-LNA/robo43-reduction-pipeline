@@ -105,6 +105,21 @@ def test_psf_columns_and_cards(tmp_path):
 
 
 @pytest.mark.usefixtures("gaussian_psf")
+def test_aperture_correction_from_the_curve_of_growth(tmp_path):
+    _product, cat, _row = _run(tmp_path, "--set", "photometry.apcor_min_stars=1000")
+    with fits.open(cat) as hdul:
+        primary = hdul[0].header
+        assert (primary["APCORMT"], primary["APCORN"], primary["APCOR4"]) == ("psf_cog", 0, 0.0)
+        energy = 1.0 - np.exp(-np.array([1.5, 3.0, 4.5, 6.0, 12.0]) ** 2 / (2 * SIGMA**2))
+        np.testing.assert_allclose(
+            [primary[f"APCOR{i}"] for i in range(1, 6)],
+            2.5 * np.log10(energy / energy[3]),
+            atol=0.06,
+        )
+        assert "APCORE1" not in primary
+
+
+@pytest.mark.usefixtures("gaussian_psf")
 def test_psf_failure_keeps_the_aperture_photometry(tmp_path, monkeypatch):
     def _fail(*_args, **_kwargs):
         raise PsfFailedError("synthetic")
@@ -274,6 +289,10 @@ def test_real_chain(tmp_path):
     with fits.open(out / "f_cat.fits") as hdul:
         primary, data = hdul[0].header, hdul["CATALOG"].data
         assert primary["PSFNSTAR"] > 50
+        assert primary["APCORMT"] == "empirical"
+        assert primary["APCOR4"] == 0.0
+        assert primary["APCOR1"] < primary["APCOR2"] < primary["APCOR3"] < 0.0
+        assert primary["APCOR5"] == pytest.approx(0.0, abs=0.01)
         index = [
             np.argmin(np.hypot(data["X_IMAGE"] - 1 - x, data["Y_IMAGE"] - 1 - y))
             for x, y, _ in stars

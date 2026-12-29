@@ -73,6 +73,10 @@ METRIC_CARDS: tuple[str, ...] = (
     # what it takes to get back to instrumental values (contract section 5a)
     "ZPINST", "ZPCOLNM", "ZPSURFO", *(f"ZPSF{i:02d}" for i in range(5)),
     "ZPPCOLB", "ZPPCOLC0", *(f"ZPPS{i:02d}" for i in range(5)),
+    # aperture correction, not included in any column (contract section 5a)
+    *(f"APCOR{i}" for i in range(1, 6)),
+    *(f"APCORE{i}" for i in range(1, 6)),
+    "APCORN", "APCORMT",
 )
 
 _MASTER_PATTERNS: tuple[tuple[str, str], ...] = (

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import json
 import logging
 
 import numpy as np
@@ -27,6 +28,7 @@ from robo43.products.catalog import (
     read_catalog,
 )
 from robo43.products.dq import DQ_DTYPE
+from robo43.products.manifest import build_manifest
 
 SHAPE = (300, 300)
 SCALE = 0.5
@@ -352,6 +354,59 @@ def test_aper_override_moves_the_zp_aperture(tmp_path):
         assert hdul[0].header["ZPAPER"] in (4.0, 8.0)
         assert "FLUX_APER_3" in hdul["CATALOG"].columns.names
         assert "FLUX_APER_4" not in hdul["CATALOG"].columns.names
+
+
+# -- aperture correction ----------------------------------------------------
+
+#: Encircled energy of the test stars (Gaussian, sigma 2 px) in the apertures, whose
+#: radii in px equal the diameters in arcsec at 0.5 arcsec/px.
+_EE = 1.0 - np.exp(-np.array([1.5, 3.0, 4.5, 6.0, 12.0]) ** 2 / 8.0)
+
+
+def test_aperture_correction_cards_leave_the_columns_alone(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        gaia_zp, "_default_gaia_cone_query", lambda *a, **_k: _fake_gaia(5.0, *a)
+    )
+    product, cat, _row = _run(tmp_path, "--instrument", "t80s", "--set", "photometry.psf=false")
+    with fits.open(cat) as hdul:
+        primary, data = hdul[0].header, hdul["CATALOG"].data
+        assert primary["APCORMT"] == "empirical"
+        assert primary["APCORN"] >= 10
+        assert primary["APCOR4"] == 0.0
+        apcor = np.array([primary[f"APCOR{i}"] for i in range(1, 6)])
+        np.testing.assert_allclose(apcor, 2.5 * np.log10(_EE / _EE[3]), atol=0.06)
+        assert all(primary[f"APCORE{i}"] >= 0 for i in range(1, 6))
+        for i in range(1, 6):
+            # the delivered magnitudes carry no correction ...
+            np.testing.assert_allclose(
+                data[f"MAG_APER_CAL_{i}"] - data[f"MAG_APER_{i}"],
+                data["ZPSRC"] - primary["ZPINST"], rtol=0, atol=1e-5,
+            )
+            # ... which brings every aperture to the reference one
+            np.testing.assert_allclose(
+                data[f"MAG_APER_CAL_{i}"] + apcor[i - 1], data["MAG_APER_CAL_4"], atol=0.06
+            )
+    sci = fits.getheader(product, "SCI")
+    assert (sci["APCORMT"], sci["APCOR1"]) == ("empirical", apcor[0])
+    assert read_catalog(product)[1].apcor == pytest.approx(tuple(apcor))
+
+    (frame,) = json.loads(build_manifest(product.parent).read_text())["frames"]
+    assert frame["metrics"]["APCORMT"] == "empirical"
+    assert frame["metrics"]["APCOR1"] == pytest.approx(apcor[0])
+    assert frame["metrics"]["APCORE1"] is not None
+    assert frame["metrics"]["APCORN"] == sci["APCORN"]
+
+    # too few stars and no PSF model: no correction, and the old cards go
+    assert main(
+        [
+            "photometry", str(product), "--in-place", "--set", "photometry.psf=false",
+            "--set", "photometry.abs_calibration=false",
+            "--set", "photometry.apcor_min_stars=1000",
+        ]
+    ) == 0
+    sci = fits.getheader(product, "SCI")
+    assert (sci["APCORMT"], sci["APCORN"]) == ("none", 0)
+    assert not [k for k in sci if k.startswith("APCOR") and k not in ("APCORMT", "APCORN")]
 
 
 # -- per-star reference magnitudes -----------------------------------------

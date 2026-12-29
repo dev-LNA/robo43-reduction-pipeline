@@ -182,6 +182,9 @@ class PhotometrySettings:
     psf: bool = True
     #: Most sources fitted jointly in one PSF stamp (the source included).
     psf_max_neighbors: int = 30
+    #: Fewest stars of an empirical aperture correction (:mod:`robo43.photometry.apcor`);
+    #: with fewer, the PSF model's curve of growth is used.
+    apcor_min_stars: int = 10
     # Gaia DR3 absolute (external) zero-point calibration -- see
     # robo43.photometry.gaia_zp. On by default: it never alters
     # instrumental_zp or any instrumental column the relative-photometry
@@ -949,6 +952,9 @@ def _validate(settings: Settings) -> None:
         raise ConfigError(msg)
     if settings.photometry.psf_max_neighbors < 1:
         msg = "photometry.psf_max_neighbors must be >= 1"
+        raise ConfigError(msg)
+    if settings.photometry.apcor_min_stars < 2:
+        msg = "photometry.apcor_min_stars must be >= 2"
         raise ConfigError(msg)
     gaia_zp_aperture = settings.photometry.gaia_zp_aperture_arcsec
     if gaia_zp_aperture != 0.0 and gaia_zp_aperture not in diameters:

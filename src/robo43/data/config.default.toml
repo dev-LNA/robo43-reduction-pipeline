@@ -72,6 +72,9 @@ min_sources = 20
 psf = true
 # Most sources fitted jointly in one PSF stamp (the source included).
 psf_max_neighbors = 30
+# Fewest stars of an empirical aperture correction (APCOR* cards); with fewer, the
+# PSF model's curve of growth is used, and without a model there is none.
+apcor_min_stars = 10
 catalog_format = "mef"
 write_catalog = true
 # Gaia DR3 absolute zero point (robo43.photometry.gaia_zp): XP synthetic

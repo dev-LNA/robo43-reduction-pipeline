@@ -1,11 +1,13 @@
 # robo43 → lnapgdb processed-data contract
 
-Version 1.4 (draft for implementation), 2026-12-28; 1.1 adds lnapgdb's review: `RA_deg`/`DEC_deg`,
+Version 1.5 (draft for implementation), 2026-12-28; 1.1 adds lnapgdb's review: `RA_deg`/`DEC_deg`,
 uniform flux unit, manifest `source_schema`; 1.2 fixes the PSF columns (per-frame PSF at detected
 positions; per-night forced PSF stays in relphot for now); 1.3 adds `manifests/`, `ORCMB`/`ORREJ`, RAWFILE
 from the raw header's `FILENAME` card; 1.4 makes the calibration invertible from the product alone
 (cards `ZPINST`, `ZPCOLNM`, `ZPPCOLB`, `ZPPCOLC0`, `ZPPSnn` and the surface cards on the catalogue;
-columns `ZPSRC`, `ZPSRC_PSF`, `BP_RP_ZP`; `MAG_AUTO_CAL` is now the calibrated `MAG_AUTO`; §5a, §5b). Decided by the user: robo43 delivers files;
+columns `ZPSRC`, `ZPSRC_PSF`, `BP_RP_ZP`; `MAG_AUTO_CAL` is now the calibrated `MAG_AUTO`; §5a, §5b);
+1.5 adds the per-frame aperture correction cards `APCOR1`..`APCOR5`, `APCORE1`..`APCORE5`, `APCORN`,
+`APCORMT` (§4.3, §5a; no column changes). Decided by the user: robo43 delivers files;
 lnapgdb loads them and is the only writer of processed, calibration and photometry rows. robo43
 still reads `primary_table` to select frames. One batch = one delivered night (or run), closed by
 its manifest; robo43 calls lnapgdb's loader (working name `load-processed <manifest>`) once,
@@ -188,6 +190,10 @@ New / changed ★:
 | `ZPPSF`, `ZPPSFERR`, `ZPPSFN` | zero point for MAG_PSF (same method as `ZP`, fitted on PSF fluxes) |
 | `ZPPCOLB`, `ZPPCOLC0`, `ZPPS00`.. | colour slope, pivot and surface coefficients of `ZPPSF` (order `ZPSURFO`) |
 | `LIMMAG5` | 5σ limiting magnitude in the PSF/aperture used for the ZP |
+| `APCOR1`..`APCOR5` | aperture correction of aperture `n` (mag, point sources) to the `ZPAPER` scale, to be ADDED to `MAG_APER_n` / `MAG_APER_CAL_n`; included in no column (§5a). Exactly 0 for the `ZPAPER` aperture; absent = unknown |
+| `APCORE1`..`APCORE5` | standard error of `APCORn` (robust scatter / sqrt(`APCORN`)); `empirical` only |
+| `APCORN` | stars in the median (0 unless `empirical`) |
+| `APCORMT` | `empirical` (median over stars of the frame) / `psf_cog` (curve of growth of the PSF model) / `none` |
 
 ## 5. Source catalogue `<raw stem>_cat.fits` ★
 
@@ -266,10 +272,34 @@ with `ZPSRC_PSF` and `ZPPSFERR` for `x = PSF`. Hence, exactly (f4 rounding, < 1e
 and `ZPSRC_PSF` the same with `ZPPSF`, `ZPPSnn`, `ZPPCOLB`, `ZPPCOLC0`. A source without a Gaia
 colour therefore gets no colour term: it is calibrated as if it had the colour `ZPCOLC0`.
 
-No aperture correction, extinction or airmass term is applied (each frame's `ZP` absorbs the
-atmosphere). One zero point, fitted on the `ZPAPER` magnitudes, calibrates AUTO and every
+No column includes an aperture correction, extinction or airmass term (each frame's `ZP` absorbs
+the atmosphere). One zero point, fitted on the `ZPAPER` magnitudes, calibrates AUTO and every
 aperture, so `MAG_APER_CAL_n` is the flux inside aperture `n` on that scale, not a total
 magnitude. A zero point per second is `ZP - 2.5 log10(EXPTIME)`.
+
+**Aperture correction.** The zero point is fitted against Gaia total magnitudes, so the `ZPAPER`
+magnitudes are on the total scale. For a point source, aperture `n` is put on it by
+
+    MAG_APER_TOT_n    = MAG_APER_CAL_n + APCORn
+    MAGERR_APER_TOT_n = sqrt(MAGERR_APER_CAL_n^2 + APCOREn^2)
+
+(`MAG_APER_n + APCORn` likewise for instrumental magnitudes, also on uncalibrated frames).
+`APCORn` is negative for apertures smaller than `ZPAPER`, positive for larger ones and 0 for
+`ZPAPER` itself. It is kept only in the header, so it is removable: not adding it (or
+`MAG_APER_CAL_n = MAG_APER_TOT_n - APCORn`) gives the delivered values exactly. It does not
+apply to extended sources, and it is one value per frame (no variation across the detector).
+
+* `APCORMT = empirical`: sigma-clipped median of `mag_ZPAPER - MAG_APER_n` over isolated (no
+  other detection within the largest aperture radius), unflagged point sources (`|SPREAD_PSF|`
+  < 0.1, else compact in `FLUX_RADIUS`) with S/N > 50 in `ZPAPER`; restricted to Gaia matches
+  when at least `photometry.apcor_min_stars` of them qualify.
+* `psf_cog` (fewer stars than that): `2.5 log10(EE_n / EE_ZPAPER)` of the PSF model at the
+  field centre; no `APCOREn`; an aperture larger than the model has no `APCORn`.
+* `none`: no `APCORn` cards. Do not assume 0.
+
+With `ZPAPER = AUTO` the reference magnitude is `MAG_AUTO` (no `APCORn` is exactly 0, and there
+is no `psf_cog`). `MAG_PSF_CAL` needs no aperture correction: `ZPPSF` is fitted on the PSF
+fluxes against total magnitudes. `MAG_AUTO_CAL` is not corrected.
 
 ## 5b. Polarimetry product
 

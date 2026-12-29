@@ -239,6 +239,12 @@ class CatalogMetrics:
     zp_psf_colb: float | None = None
     zp_psf_colc0: float | None = None
     zp_psf_surf: tuple[float, ...] | None = None
+    #: Aperture correction of apertures 1.. and its errors (cards ``APCORn``/``APCOREn``),
+    #: see :mod:`robo43.photometry.apcor`.
+    apcor: tuple[float, ...] | None = None
+    apcor_err: tuple[float, ...] | None = None
+    apcor_n: int | None = None
+    apcor_meth: str | None = None
 
     def to_header(self) -> fits.Header:
         header = fits.Header()
@@ -250,8 +256,8 @@ class CatalogMetrics:
                 header[keyword] = (_format_aper_rad(value), comment)
             else:
                 header[keyword] = (value, comment)
-        for field in _SURFACE_FIELDS:
-            for keyword, value, comment in _surface_cards(field, getattr(self, field)):
+        for field in _SERIES_FIELDS:
+            for keyword, value, comment in _series_cards(field, getattr(self, field)):
                 header[keyword] = (value, comment)
         return header
 
@@ -268,12 +274,12 @@ class CatalogMetrics:
                 kwargs[field] = bool(value)
             else:
                 kwargs[field] = value
-        for field, (prefix, _comment) in _SURFACE_FIELDS.items():
-            coefs: list[float] = []
-            while f"{prefix}{len(coefs):02d}" in header:
-                coefs.append(float(header[f"{prefix}{len(coefs):02d}"]))
-            if coefs:
-                kwargs[field] = tuple(coefs)
+        for field, (keyword, _comment, first) in _SERIES_FIELDS.items():
+            values: list[float] = []
+            while keyword.format(first + len(values)) in header:
+                values.append(float(header[keyword.format(first + len(values))]))
+            if values:
+                kwargs[field] = tuple(values)
         return cls(**kwargs)
 
 
@@ -356,20 +362,28 @@ _FIELD_KEYWORDS: dict[str, tuple[str, str]] = {
     "zp_surfo": ("ZPSURFO", "ZP spatial surface order (0=none)"),
     "zp_psf_colb": ("ZPPCOLB", "ZPPSF Gaia BP-RP colour-term slope"),
     "zp_psf_colc0": ("ZPPCOLC0", "ZPPSF colour-term pivot, Gaia BP-RP, mag"),
+    "apcor_n": ("APCORN", "stars in the aperture correction"),
+    "apcor_meth": ("APCORMT", "empirical, psf_cog or none"),
 }
 
-#: tuple field -> (keyword prefix, comment): one card ``<prefix>nn`` per coefficient.
-_SURFACE_FIELDS: dict[str, tuple[str, str]] = {
-    "zp_surf": ("ZPSF", "ZP spatial surface coefficient"),
-    "zp_psf_surf": ("ZPPS", "ZPPSF spatial surface coefficient"),
+#: tuple field -> (keyword format, comment format, number of the first card): one card per
+#: element.  Surface coefficients are numbered from 00, apertures from 1 (as ``APERDn``).
+_SERIES_FIELDS: dict[str, tuple[str, str, int]] = {
+    "zp_surf": ("ZPSF{:02d}", "ZP spatial surface coefficient {}", 0),
+    "zp_psf_surf": ("ZPPS{:02d}", "ZPPSF spatial surface coefficient {}", 0),
+    "apcor": ("APCOR{}", "aperture {} correction, mag", 1),
+    "apcor_err": ("APCORE{}", "APCOR{} standard error, mag", 1),
 }
 
 
-def _surface_cards(
-    field: str, coefs: Sequence[float] | None
+def _series_cards(
+    field: str, values: Sequence[float] | None
 ) -> list[tuple[str, float, str]]:
-    prefix, comment = _SURFACE_FIELDS[field]
-    return [(f"{prefix}{i:02d}", float(c), f"{comment} {i}") for i, c in enumerate(coefs or ())]
+    keyword, comment, first = _SERIES_FIELDS[field]
+    return [
+        (keyword.format(i), float(v), comment.format(i))
+        for i, v in enumerate(values or (), start=first)
+    ]
 
 
 def _format_aper_rad(radii: Sequence[float]) -> str:
@@ -462,12 +476,13 @@ _CONTRACT_FIELDS: tuple[str, ...] = (
     "psf_soft", "psf_softv", "psf_nstar", "psf_fwhm", "psf_chi2", "psf_hs",
     "zp_psf", "zp_psf_err", "zp_psf_n",
     "zp_inst", "zp_colnm", "zp_surfo", "zp_surf", "zp_psf_colb", "zp_psf_colc0", "zp_psf_surf",
+    "apcor", "apcor_err", "apcor_n", "apcor_meth",
 )
 
 #: Cards a rerun must drop from a SCI header before writing the new ones.
 #: ``AIRMASS`` and ``PIXSCALE`` may come from the raw header and are only overwritten.
 _STALE_CARD_RE = re.compile(
-    r"^(ZPABS\w*|ZPT\d\d|ZPSF\d\d|ZPPS\d\d|ZPSURFO|SPZPRNG|SPZPRES|APER[DR]\d+)$"
+    r"^(ZPABS\w*|ZPT\d\d|ZPSF\d\d|ZPPS\d\d|ZPSURFO|SPZPRNG|SPZPRES|APER[DR]\d+|APCORE?\d+)$"
 )
 
 
@@ -476,7 +491,7 @@ def clear_photometry_cards(header: fits.Header) -> None:
     keys = {
         _FIELD_KEYWORDS[f][0]
         for f in _CONTRACT_FIELDS
-        if f not in ("airmass", "pix_scale") and f not in _SURFACE_FIELDS
+        if f not in ("airmass", "pix_scale") and f not in _SERIES_FIELDS
     }
     for key in [k for k in header if k in keys or _STALE_CARD_RE.match(k)]:
         del header[key]
@@ -494,8 +509,8 @@ def photometry_cards(
         value = getattr(metrics, name)
         if value is None or (isinstance(value, float) and not np.isfinite(value)):
             continue
-        if name in _SURFACE_FIELDS:
-            cards += _surface_cards(name, value)
+        if name in _SERIES_FIELDS:
+            cards += _series_cards(name, value)
             continue
         keyword, comment = _FIELD_KEYWORDS[name]
         cards.append((keyword, value, comment))
