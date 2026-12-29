@@ -93,13 +93,15 @@ def _manifest(path: Path) -> dict:
 
 
 def test_failflag_status_and_names():
-    assert [f.value for f in FailFlag] == [1 << i for i in range(21)]
+    assert [f.value for f in FailFlag] == [1 << i for i in (*range(21), *range(24, 32))]
     assert FAILFLAG_BITS["0"] == "HEADER_UNREADABLE" and FAILFLAG_BITS["20"] == "PSF_FAILED"
     assert status_from_flags(0) == "ok"
     assert status_from_flags(FailFlag.CALIB_BORROWED | FailFlag.ASTROM_FAILED) == "ok"
     assert status_from_flags(FailFlag.NO_GAIN) == "degraded"
     assert status_from_flags(FailFlag.NO_BIAS | FailFlag.WRITE_FAILED) == "failed"
-    assert flag_names(1 | 64 | 1 << 24) == ["HEADER_UNREADABLE", "NO_BIAS", "BIT24"]
+    assert flag_names(1 | 64 | 1 << 21 | 1 << 24) == [
+        "HEADER_UNREADABLE", "NO_BIAS", "BIT21", "NO_OFFSET",
+    ]
 
 
 @pytest.mark.parametrize(
@@ -433,7 +435,9 @@ def test_manifest_of_a_reduced_night(night):
     assert masters["bias"]["uuid"] == good["masters"]["bias"]
     assert masters["bias"]["night"] == "20251107"
     (seq,) = manifest["sequences"]
-    assert (seq["status"], seq["failflag"], seq["fail_bits"]) == ("failed", 1 << 24, ["BIT24"])
+    assert (seq["status"], seq["failflag"], seq["fail_bits"]) == (
+        "failed", 1 << 24, ["NO_OFFSET"],
+    )
 
 
 @pytest.mark.parametrize(

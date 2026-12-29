@@ -39,6 +39,7 @@ __all__ = [
     "best_aperture",
     "fit_half_wave",
     "fit_quarter_wave",
+    "linear_sigma_p",
     "polarization",
 ]
 
@@ -60,7 +61,8 @@ class StokesFit:
     of freedom left (three half-wave positions, ``k`` included) ``sigma_fit`` is NaN
     and they follow from the flux errors.  ``sigma_photon`` is the
     photon-noise uncertainty of Q and U.  ``z`` and ``psi`` have one entry per
-    input position, ``z`` being NaN where the fluxes are unusable.
+    input position, ``z`` being NaN where the fluxes are unusable; ``in_k`` marks
+    the positions whose fluxes determine ``k`` (all False for a failed fit).
     """
 
     q: float
@@ -81,6 +83,7 @@ class StokesFit:
     converged: bool = False
     ill_conditioned: bool = False
     n_iter: int = 0
+    in_k: np.ndarray | None = None
 
     @property
     def p(self) -> float:
@@ -90,10 +93,7 @@ class StokesFit:
     @property
     def sigma_p(self) -> float:
         """Uncertainty of P propagated from sigma_q and sigma_u."""
-        p = self.p
-        if p > 0:
-            return float(np.hypot(self.q * self.sigma_q, self.u * self.sigma_u) / p)
-        return float((self.sigma_q + self.sigma_u) / 2)
+        return linear_sigma_p(self.q, self.u, self.sigma_q, self.sigma_u)
 
     @property
     def flags(self) -> SourceFlag:
@@ -104,6 +104,14 @@ class StokesFit:
         if self.sigma_fit > 3 * self.sigma_z_photon:
             flag |= SourceFlag.POOR_FIT
         return flag
+
+
+def linear_sigma_p(q: float, u: float, sigma_q: float, sigma_u: float) -> float:
+    """Uncertainty of ``hypot(q, u)``; the mean of the two errors when it vanishes."""
+    p = float(np.hypot(q, u))
+    if p > 0:
+        return float(np.hypot(q * sigma_q, u * sigma_u) / p)
+    return float((sigma_q + sigma_u) / 2)
 
 
 def _half_design(psi_rad: np.ndarray) -> np.ndarray:
@@ -141,7 +149,7 @@ def _failed(n_par: int, z: np.ndarray, psi: np.ndarray, n_pos: int, cycles: int)
     return StokesFit(
         q=nan, u=nan, v=third, sigma_q=nan, sigma_u=nan, sigma_v=third, sigma_fit=nan,
         sigma_photon=nan, k=nan, n_pos=n_pos, chi2_red=nan, z=z, psi=psi, n_cycles=cycles,
-        ill_conditioned=True,
+        ill_conditioned=True, in_k=np.zeros(len(psi), bool),
     )
 
 
@@ -216,6 +224,8 @@ def _fit(
     sigma = np.sqrt(np.diag(cov))
     chi2 = float(np.sum(residual**2 / var_z) / dof) if dof > 0 and np.all(var_z > 0) else np.nan
     z_full[good] = z
+    in_k = np.zeros(psi.size, bool)
+    in_k[np.flatnonzero(good)[members]] = True
     third = n_par == 3
     return StokesFit(
         q=float(params[0]),
@@ -236,6 +246,7 @@ def _fit(
         converged=bool(converged),
         ill_conditioned=bool(condition > MAX_CONDITION),
         n_iter=n_iter,
+        in_k=in_k,
     )
 
 

@@ -4,7 +4,8 @@ Reads the headers of reduced ``_proc.fits`` products, keeps the science frames
 taken through a waveplate (Cam1 + IAGPOL or SPARC4), groups them into sequences
 and writes one product per sequence under
 ``<outdir>/<night>/polarimetry/`` (``<outdir>/polarimetry/`` when ``--outdir`` is
-the night directory), plus ``<outdir>/polarimetry_status.csv``.  The inputs are
+the night directory), plus ``<outdir>/polarimetry_status.csv``.  A product that is
+replaced (``--clobber``) is kept under ``<night>/superseded/``.  The inputs are
 never modified.  The measurement itself is in :mod:`robo43.polarimetry.stage`.
 """
 

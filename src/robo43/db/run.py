@@ -56,9 +56,15 @@ STAGES: tuple[str, ...] = ("reduce", "astrometry", "photometry", "polarimetry")
 UNKNOWN_NIGHT = "unknown"
 #: The status tables a stage makes stale: a reduction invalidates those of the later stages.
 _STALE_TABLES: dict[str, tuple[str, ...]] = {
-    "reduce": (STATUS_CSV, "astrometry_status.csv", "photometry_status.csv"),
+    "reduce": (
+        STATUS_CSV,
+        "astrometry_status.csv",
+        "photometry_status.csv",
+        "polarimetry_status.csv",
+    ),
     "astrometry": ("astrometry_status.csv",),
     "photometry": ("photometry_status.csv",),
+    "polarimetry": ("polarimetry_status.csv",),
 }
 
 

@@ -464,25 +464,126 @@ def _master_paths(night_dir: Path) -> list[tuple[Path, str]]:
 # --------------------------------------------------------------------------- sequences, superseded
 
 
-def _sequence_entries(night_dir: Path) -> list[dict[str, Any]]:
-    entries = []
-    for path in sorted((night_dir / "polarimetry").glob("*_pol.fits")):
-        try:
-            header = fits.getheader(path, 0)
-            flags = _int(header.get("FAILFLAG"))
-            entries.append(
+def _optional_int(value: Any) -> int | None:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _positions(value: Any) -> list[int]:
+    return [int(p) for p in str(value or "").split(",") if p.strip()]
+
+
+def _sequence_entry(path: Path) -> dict[str, Any]:
+    """The entry (contract section 2.3) of one polarimetry product on disk."""
+    with fits.open(path) as hdul:
+        header = hdul[0].header.copy()
+        frames: list[dict[str, Any]] = []
+        if "POLFRAME" in hdul:
+            table = hdul["POLFRAME"].data
+            names = set(hdul["POLFRAME"].columns.names)
+
+            def text(row: Any, *columns: str) -> str | None:
+                return next((str(row[c]) for c in columns if c in names and str(row[c])), None)
+
+            frames = [
                 {
-                    "uuid": _card(header, "PRODUUID"),
-                    "path": str(path),
-                    "sha256": sha256_file(path),
-                    "status": _card(header, "PROCSTAT"),
-                    "failflag": flags,
-                    "fail_bits": flag_names(flags),
+                    "rawfile": text(row, "rawfile", "raw_name"),
+                    "product_uuid": text(row, "product_uuid"),
+                    "position": int(row["position"]),
+                    "psi_deg": _json_value(row["psi"]),
                 }
-            )
-        except OSError as exc:
+                for row in table
+            ]
+    sha = sha256_file(path)
+    uid = _card(header, "PRODUUID") or content_uuid(sha)
+    flags = _int(header.get("FAILFLAG"))
+    status = _card(header, "PROCSTAT") or str(_card(header, "STATUS") or "").lower() or None
+    return {
+        "uuid": uid,
+        "path": str(path),
+        "sha256": sha,
+        "current_uuid": uid,
+        "instrume": _card(header, "INSTRUME"),
+        "object": _card(header, "OBJECT"),
+        "filter": _card(header, "FILTER"),
+        "channel": _optional_int(_card(header, "CHANNEL")),
+        "retarder": _card(header, "RETARDER"),
+        "positions": _positions(header.get("POSLIST")),
+        "n_frames": _card(header, "NFRAMES"),
+        "frames": frames,
+        "beam_dx": _card(header, "BEAMDX"),
+        "beam_dy": _card(header, "BEAMDY"),
+        "beam_scatter": _card(header, "BEAMSCAT"),
+        "n_pairs": _card(header, "NPAIRS"),
+        "theta0_deg": _card(header, "THETA0"),
+        "status": status,
+        "failflag": flags,
+        "fail_bits": flag_names(flags),
+    }
+
+
+def _attempt_entry(row: Mapping[str, str], current: str | None) -> dict[str, Any]:
+    """A failed attempt that wrote nothing; ``current`` is the product that stays current."""
+    flags = _int(row.get("failflag"))
+
+    def number(key: str) -> float | None:
+        return _number(row, key)
+
+    return {
+        "uuid": None,
+        "path": None,
+        "sha256": None,
+        "current_uuid": current,
+        "instrume": row.get("instrume") or None,
+        "object": row.get("object") or None,
+        "filter": row.get("filter") or None,
+        "channel": _optional_int(row.get("channel")),
+        "retarder": row.get("retarder") or None,
+        "positions": _positions(row.get("positions")),
+        "n_frames": _optional_int(row.get("n_frames")),
+        "frames": [],
+        "beam_dx": number("beam_dx"),
+        "beam_dy": number("beam_dy"),
+        "beam_scatter": None,
+        "n_pairs": _optional_int(row.get("n_pairs")),
+        "theta0_deg": None,
+        "status": "failed",
+        "failflag": flags,
+        "fail_bits": flag_names(flags),
+    }
+
+
+def _sequence_entries(night_dir: Path) -> list[dict[str, Any]]:
+    """Every sequence product of the night, and every attempt that failed to write one.
+
+    The attempts come from ``polarimetry_status.csv``: a ``failed`` row with an empty ``uuid``
+    that is not older than the file it names (which is then an earlier version).
+    """
+    directory = night_dir / "polarimetry"
+    status_csv = night_dir / "polarimetry_status.csv"
+    rows = _read_csv(status_csv)
+    written = status_csv.stat().st_mtime_ns if rows else 0
+    attempts: dict[str, dict[str, str]] = {}
+    for row in rows:
+        if row.get("status") != "failed" or row.get("uuid") != "" or not row.get("product"):
+            continue
+        name = Path(row["product"]).name
+        current = directory / name
+        if not current.is_file() or current.stat().st_mtime_ns <= written:
+            attempts[name] = row
+
+    entries: dict[str, dict[str, Any]] = {}
+    for path in sorted(directory.glob("*_pol.fits")):
+        try:
+            entries[path.name] = _sequence_entry(path)
+        except (OSError, KeyError, ValueError) as exc:
             logger.error("cannot read sequence product %s: %s", path, exc)
-    return entries
+    for name, row in attempts.items():
+        current = entries.get(name, {}).get("uuid")
+        entries[name] = _attempt_entry(row, current)
+    return [entries[name] for name in sorted(entries)]
 
 
 def _kind(name: str) -> str:
@@ -500,7 +601,11 @@ def _superseded_entries(night_dir: Path) -> list[dict[str, Any]]:
     old = sorted(p for p in root.glob("*/*") if p.is_file())
     if not old:
         return []
-    live = [*night_dir.glob("*_proc.fits"), *(p for p, _ in _master_paths(night_dir))]
+    live = [
+        *night_dir.glob("*_proc.fits"),
+        *(p for p, _ in _master_paths(night_dir)),
+        *night_dir.glob("polarimetry/*_pol.fits"),
+    ]
     #: replaced PRODUUID -> the PRODUUID that replaced it
     successor: dict[str, str] = {}
     for path in [*live, *old]:
@@ -597,6 +702,7 @@ def build_manifest(
                 ("reduce", "proc_status.csv"),
                 ("astrometry", "astrometry_status.csv"),
                 ("photometry", "photometry_status.csv"),
+                ("polarimetry", "polarimetry_status.csv"),
             )
             if (night_dir / name).is_file()
         ]

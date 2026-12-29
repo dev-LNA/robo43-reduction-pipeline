@@ -1,8 +1,9 @@
 """``FAILFLAG`` bits of the robo43 -> lnapgdb contract (``docs/CONTRACT_lnapgdb.md`` section 3).
 
 A frame is **failed** when any fatal bit is set, **degraded** when a degraded bit is set and no
-fatal one, **ok** otherwise.  Astrometry and photometry bits never change the status.  Bits 24+
-belong to the polarimetry stage and 32+ are reserved for spectroscopy.
+fatal one, **ok** otherwise.  Astrometry and photometry bits never change the status.  Bits 24-31
+belong to the polarimetry stage (one per sequence; :class:`robo43.polarimetry.flags.SequenceFail`
+has the same values) and 32+ are reserved for spectroscopy.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ __all__ = [
     "FATAL_BITS",
     "INFO_BITS",
     "PHOTOMETRY_BITS",
+    "POLARIMETRY_BITS",
     "WARNING_BITS",
     "FailFlag",
     "flag_names",
@@ -47,6 +49,15 @@ class FailFlag(IntFlag):
     FEW_SOURCES = 1 << 18
     ZP_FAILED = 1 << 19
     PSF_FAILED = 1 << 20
+    # polarimetry sequences
+    NO_OFFSET = 1 << 24
+    TOO_FEW_PAIRS = 1 << 25
+    TOO_FEW_POSITIONS = 1 << 26
+    NO_SOURCES = 1 << 27
+    PHOTOMETRY_FAILED = 1 << 28
+    FIT_FAILED = 1 << 29
+    UNKNOWN_RETARDER = 1 << 30
+    ILL_CONDITIONED = 1 << 31
 
 
 FATAL_BITS = (
@@ -65,6 +76,16 @@ INFO_BITS = FailFlag.CALIB_BORROWED
 ASTROMETRY_BITS = FailFlag.ASTROM_FAILED | FailFlag.ASTROM_ERROR
 PHOTOMETRY_BITS = (
     FailFlag.PHOT_FAILED | FailFlag.FEW_SOURCES | FailFlag.ZP_FAILED | FailFlag.PSF_FAILED
+)
+POLARIMETRY_BITS = (
+    FailFlag.NO_OFFSET
+    | FailFlag.TOO_FEW_PAIRS
+    | FailFlag.TOO_FEW_POSITIONS
+    | FailFlag.NO_SOURCES
+    | FailFlag.PHOTOMETRY_FAILED
+    | FailFlag.FIT_FAILED
+    | FailFlag.UNKNOWN_RETARDER
+    | FailFlag.ILL_CONDITIONED
 )
 
 #: The manifest's ``failflag_bits``: bit number (a string, as JSON keys are) -> name.

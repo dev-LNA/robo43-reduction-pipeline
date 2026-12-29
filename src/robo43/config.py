@@ -92,6 +92,12 @@ SCIENCE_SECTIONS: tuple[str, ...] = (
 #: introducing it does not change ``PIPECFG`` of existing products; any other value is hashed.
 HASH_OMIT_IF_DEFAULT: dict[tuple[str, str], Any] = {
     ("calib", "gain_from_header"): True,
+    # [polarimetry] is not in PIPECFG; these are left out of POLCFG the same way.
+    ("polarimetry", "q_inst_err"): None,
+    ("polarimetry", "u_inst_err"): None,
+    ("polarimetry", "theta0_err_deg"): None,
+    ("polarimetry", "qu_ref"): "",
+    ("polarimetry", "theta0_ref"): "",
 }
 
 
@@ -271,6 +277,14 @@ class PolarimetrySettings:
     #: Instrumental polarisation (fractions), subtracted from Q and U.
     q_inst: float = 0.0
     u_inst: float = 0.0
+    #: 1-sigma uncertainties of q_inst, u_inst (fractions) and theta0_deg; None = unknown.
+    #: The first two are added in quadrature to the product's ``p_err``.
+    q_inst_err: float | None = None
+    u_inst_err: float | None = None
+    theta0_err_deg: float | None = None
+    #: Where q_inst/u_inst and theta0_deg come from (standards, table); "" = not stated.
+    qu_ref: str = ""
+    theta0_ref: str = ""
     detect_threshold_sigma: float = 5.0
     #: Fewest beam pairs, also the support needed by the sparse-field offset.
     min_pairs_sparse: int = 1
@@ -635,8 +649,12 @@ class Settings:
 
     def polarimetry_config_hash(self) -> str:
         """Short digest of ``[polarimetry]`` plus :meth:`config_hash` (card ``POLCFG``)."""
+        section = dict(self.to_dict()["polarimetry"])
+        for (name, key), default in HASH_OMIT_IF_DEFAULT.items():
+            if name == "polarimetry" and section.get(key) == default:
+                del section[key]
         blob = json.dumps(
-            {"PIPECFG": self.config_hash(), "polarimetry": self.to_dict()["polarimetry"]},
+            {"PIPECFG": self.config_hash(), "polarimetry": section},
             sort_keys=True,
             default=str,
         )
@@ -992,6 +1010,13 @@ def _validate(settings: Settings) -> None:
         ),
         ("polarimetry.detect_threshold_sigma must be > 0", pol.detect_threshold_sigma > 0),
         ("polarimetry.target_radius_px must be > 0", pol.target_radius_px > 0),
+        (
+            "polarimetry.q_inst_err, u_inst_err and theta0_err_deg must be >= 0",
+            all(
+                e is None or e >= 0
+                for e in (pol.q_inst_err, pol.u_inst_err, pol.theta0_err_deg)
+            ),
+        ),
     ):
         if not ok:
             raise ConfigError(where)

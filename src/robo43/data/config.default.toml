@@ -138,6 +138,11 @@ theta0_deg = 0.0
 theta_sign = 1
 q_inst = 0.0
 u_inst = 0.0
+# Uncertainties of q_inst, u_inst (fractions) and theta0_deg are unknown unless set:
+# q_inst_err, u_inst_err, theta0_err_deg.
+# Where the values above come from (standard stars, table), recorded in the product.
+qu_ref = ""
+theta0_ref = ""
 detect_threshold_sigma = 5.0
 min_pairs_sparse = 1
 target_radius_px = 150.0

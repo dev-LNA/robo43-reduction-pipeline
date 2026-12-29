@@ -1,13 +1,15 @@
 # robo43 → lnapgdb processed-data contract
 
-Version 1.5 (draft for implementation), 2026-12-28; 1.1 adds lnapgdb's review: `RA_deg`/`DEC_deg`,
+Version 1.6 (draft for implementation), 2026-12-28; 1.1 adds lnapgdb's review: `RA_deg`/`DEC_deg`,
 uniform flux unit, manifest `source_schema`; 1.2 fixes the PSF columns (per-frame PSF at detected
 positions; per-night forced PSF stays in relphot for now); 1.3 adds `manifests/`, `ORCMB`/`ORREJ`, RAWFILE
 from the raw header's `FILENAME` card; 1.4 makes the calibration invertible from the product alone
 (cards `ZPINST`, `ZPCOLNM`, `ZPPCOLB`, `ZPPCOLC0`, `ZPPSnn` and the surface cards on the catalogue;
 columns `ZPSRC`, `ZPSRC_PSF`, `BP_RP_ZP`; `MAG_AUTO_CAL` is now the calibrated `MAG_AUTO`; §5a, §5b);
 1.5 adds the per-frame aperture correction cards `APCOR1`..`APCOR5`, `APCORE1`..`APCORE5`, `APCORN`,
-`APCORMT` (§4.3, §5a; no column changes). Decided by the user: robo43 delivers files;
+`APCORMT` (§4.3, §5a; no column changes); 1.6 delivers the polarimetry product (§5b: table `POLPOS`,
+`FLUXUNIT`, input provenance, identity cards, instrumental-polarisation uncertainties, versioning),
+its manifest entry (§2.3) and the names of `FAILFLAG` bits 24-31 (§3). Decided by the user: robo43 delivers files;
 lnapgdb loads them and is the only writer of processed, calibration and photometry rows. robo43
 still reads `primary_table` to select frames. One batch = one delivered night (or run), closed by
 its manifest; robo43 calls lnapgdb's loader (working name `load-processed <manifest>`) once,
@@ -25,7 +27,8 @@ Paths in this document are absolute in the delivered files, like `primary_table.
     <raw stem>_proc.fits          # one processed product per raw frame (MEF)
     <raw stem>_cat.fits           # per-frame source catalogue (astrometry-solved frames only)
     calib/[cfg_<key>/]master_*.fits, mask.fits, coldpix_*.fits   # masters built or reused
-    polarimetry/<object>_<filter>_<first raw stem>_pol.fits      # per-sequence polarimetry
+    polarimetry/<object>_<filter>_<first raw stem>_pol.fits      # per-sequence polarimetry (§5b)
+    polarimetry_status.csv        # one row per sequence of the last polarimetry run
     superseded/<PRODUUID>/<file>  # earlier versions replaced by a reprocessing (never deleted)
     logs/<stage>.log
 ```
@@ -33,6 +36,10 @@ Paths in this document are absolute in the delivered files, like `primary_table.
 Each run's `manifest.json` lists only the frames that run processed; when a later run writes a new
 one, the previous manifest is first copied to `manifests/<its manifest_uuid>.json`. A loader that
 has fallen behind loads every manifest in `manifests/` it has not loaded yet, then `manifest.json`.
+
+In a polarimetry file name `<object>` is the normalised object name (lower case, without spaces,
+`_` or `-`), `<first raw stem>` is the name of the sequence's first input product without `_proc`
+and the extension, and characters outside `A-Za-z0-9.+_-` are dropped.
 
 A reprocessing never silently replaces a good product: the previous file moves to
 `superseded/<its PRODUUID>/` before the new one is written, and a reprocessing that FAILS leaves
@@ -96,11 +103,25 @@ carry that name, and `inputs[].rawfile` uses it.
 `masters`: {"bias": uuid|null, "dark": …, "flat": …, "mask": …},
 `metrics`: the product's header metrics listed in §4 (flat key → value; null when absent).
 
-### 2.3 Polarimetry sequence entry ★ (phase 1 of the polarimetry plan)
-`uuid`, `path`, `sha256`, `instrume`, `object`, `filter`, `channel`, `retarder` (half|quarter),
-`positions` [int], `n_frames`, `frames`: [{"rawfile", "product_uuid", "position", "psi_deg"}],
-`beam_dx`, `beam_dy`, `beam_scatter`, `n_pairs`, `theta0_deg`, `status`, `failflag`
-(bits 24+ of §3), `fail_bits`.
+### 2.3 Polarimetry sequence entry
+One entry per sequence product under the night's `polarimetry/`, failed ones included, and one per
+attempt that wrote nothing.
+
+`uuid` (= the product's `PRODUUID`), `path`, `sha256`, `current_uuid` (the product current after
+this run), `instrume`, `object`, `filter`, `channel` (int or null), `retarder` (half|quarter),
+`positions` [int, one per frame in time order], `n_frames`,
+`frames`: [{"rawfile", "product_uuid", "position", "psi_deg"}] (every input of the sequence; `used`
+in `POLFRAME` says which were measured), `beam_dx`, `beam_dy`, `beam_scatter`, `n_pairs`,
+`theta0_deg`, `status` (ok|failed), `failflag` (bits 24-31 of §3), `fail_bits`.
+
+* A sequence that failed has a product with empty `POLSRC`/`POLAPER`/`POLPOS`, listed with
+  `status` `failed`.
+* When the attempt wrote nothing (it failed and an existing good product is kept, or the file
+  could not be written: `WRITE_FAILED`), `uuid`, `path` and `sha256` are null, `current_uuid` is
+  the product that stays current (null if there is none), `frames` is empty and `beam_scatter`
+  and `theta0_deg` are null. The other fields come from `polarimetry_status.csv`.
+* Frames that were never grouped into a sequence (fewer than `polarimetry.min_positions`
+  positions, acquisition frames) have no entry here; their frame entries (§2.2) are unaffected.
 
 ## 3. FAILFLAG bits
 
@@ -132,8 +153,18 @@ unsolved frame has no catalogue.
 | 19 | 524288 | ZP_FAILED | photometry | no photometric zero point (method `none`) |
 | 20 | 1048576 | PSF_FAILED | photometry | the PSF model or PSF fit failed (aperture photometry kept) |
 | 21-23 | | reserved | | |
-| 24-31 | | polarimetry | | defined by the polarimetry stage (no offset, too few pairs, too few positions, …) |
+| 24 | 16777216 | NO_OFFSET | sequence | no significant beam offset |
+| 25 | 33554432 | TOO_FEW_PAIRS | sequence | fewer beam pairs than required |
+| 26 | 67108864 | TOO_FEW_POSITIONS | sequence | fewer distinct waveplate positions than required |
+| 27 | 134217728 | NO_SOURCES | sequence | nothing detected on any frame |
+| 28 | 268435456 | PHOTOMETRY_FAILED | sequence | the beams could not be measured (unreadable input, mixed flux units, …) |
+| 29 | 536870912 | FIT_FAILED | sequence | no finite Stokes fit |
+| 30 | 1073741824 | UNKNOWN_RETARDER | sequence | half- or quarter-wave not known |
+| 31 | 2147483648 | ILL_CONDITIONED | sequence (warning) | the position set separates the Stokes parameters badly; `status` stays ok |
 | 32+ | | spectroscopy | | reserved |
+
+Bits 24-31 are set on polarimetry sequences only (and never on frames). The `failflag` column
+needs a 64-bit integer: bit 31 does not fit a signed 32-bit one.
 
 ## 4. FITS cards
 
@@ -303,41 +334,88 @@ fluxes against total magnitudes. `MAG_AUTO_CAL` is not corrected.
 
 ## 5b. Polarimetry product
 
-`polarimetry/*_pol.fits` (`robo43.polarimetry`, on `main`; not yet on this branch). Primary header
-plus `POLSRC` (one row per beam pair, best aperture), `POLAPER` (pair x aperture) and `POLFRAME`
-(one row per input frame).
+`polarimetry/*_pol.fits`, one per waveplate sequence (`robo43.polarimetry`): an empty primary HDU
+and the binary tables `POLSRC`, `POLAPER`, `POLFRAME`, `POLPOS`. Pixel coordinates are 0-based;
+`q`, `u`, `v`, `p` are fractions; angles are degrees.
 
-**Recoverable today**
+### Primary header
 
-* `q`, `u` are fractions in the instrument frame with the instrumental polarisation already
-  subtracted: raw `q = q + QINST`, raw `u = u + UINST`. `v` (quarter-wave) has no correction.
-* `theta = (THETA0 + POLSIGN * atan2(u, q)/2) mod 180`; only `theta` is rotated. The instrumental
-  angle is `atan2(u, q)/2`; `p = hypot(q, u)`.
-* `EBEAM` names the beam taken as extraordinary (swapping it flips `q`, `u`, `v`).
-* `p_err` is propagated along the RAW vector, `hypot(q_raw sigma_q, u_raw sigma_u) / p_raw`, not
-  the corrected one; `p_debiased` and `theta_err` derive from it. No difference while
-  `QINST = UINST = 0`.
-* There are no polarimetric magnitudes and no zero point. `flux_e`, `flux_o` are sky-subtracted
-  counts per exposure at `aper_px`, averaged over the positions: not calibrated.
+| cards | meaning |
+|---|---|
+| `PRODUUID`, `PRODSUPR` | uuid4 of this version; the one it replaced (absent for a first version; kept under `superseded/<uuid>/`) |
+| `PROCSTAT`, `STATUS`, `FAILFLAG` | `ok`/`failed`, the same in capitals, §3 bits |
+| `PIPEVER`, `PIPEGIT`, `PIPECFG`, `PIPEDATE`, `POLCFG` | as §4.1; `POLCFG` hashes `[polarimetry]` + `PIPECFG` |
+| `INSTPROF`, `INSTPVER`, `TELESCOP`, `INSTRUME` | from the inputs |
+| `NIGHT`, `OBJECT`, `FILTER`, `CHANNEL`, `RETARDER`, `EXPTIME`, `BINNING`, `RA`, `DEC` | sequence context (`EXPTIME`, `RA`, `DEC`: one frame's; per frame in `POLFRAME`) |
+| `NPOS`, `POSLIST`, `NFRAMES`, `REFFRAME`, `NPAIRS` | positions, frames, reference frame, beam pairs |
+| `BEAMDX`, `BEAMDY`, `BEAMSCAT`, `OFFMETH`, `OFFREF`, `TARGETID`, `KMIN`, `KMAX` | beam offset, how it was found, target pair, range of `k` |
+| `EBEAM` | which beam (`upper`/`lower`) is taken as extraordinary; swapping it flips `q`, `u`, `v` |
+| `FLUXUNIT` | `electron` or `adu`, from the inputs' `BUNIT`; absent when they disagree (the sequence fails) |
+| `QINST`, `UINST`, `THETA0`, `POLSIGN` | instrumental polarisation and angle convention applied; written even when 0 |
+| `QINSTERR`, `UINSTERR`, `TH0ERR` | their 1-sigma uncertainties; absent = unknown |
+| `QUREF`, `TH0REF` | where `QINST`/`UINST` and `THETA0` come from: the configured text (`polarimetry.qu_ref`, `theta0_ref`), else `config` (a value or uncertainty was configured) or `default` |
 
-**Missing (to be added when `main` is merged)**
+The raw files are listed per frame (`POLFRAME.rawfile`) instead of a `RAWFILE` card; the file's
+own sha256 is in the manifest.
 
-1. New binary table `POLPOS`, one row per pair x aperture x frame used: `id` (i4), `aper_px` (f8,
-   pix), `frame` (i4, 0-based row of `POLFRAME`), `position` (i4), `psi` (f8, deg), `flux_e`,
-   `err_e`, `flux_o`, `err_o` (f8, sky-subtracted electrons), `z` (f8, NaN where unusable), `in_k`
-   (bool: the position is in the complete cycles that determine `k`), `flags` (i4, OR of both
-   beams), `sky_e`, `sky_o` (f4, per pixel). `z = (flux_e - k flux_o) / (flux_e + k flux_o)` with
-   `k` of the matching `POLAPER` row. Without this table the per-position beam ratios and fluxes
-   are lost: only `k`, the fitted Stokes values and mean fluxes are stored.
-2. `FLUXUNIT` card (`electron` or `adu`): the stage does not read `BUNIT`, so a NO_GAIN input is
-   delivered labelled as electrons. Mixed units within a sequence must fail the sequence.
-3. `QINSTERR`, `UINSTERR`, `TH0ERR` (NaN/absent = unknown) and `QUREF` (standards or table the
-   values came from). `QINST`, `UINST`, `THETA0`, `POLSIGN` are written even when 0.
-4. `POLFRAME` columns `product_uuid`, `rawfile`, `exptime`; primary `PRODUUID` (needed by §2.3;
-   the header `EXPTIME` is only the first frame's).
-5. `p_err`: propagate along the corrected vector and add `QINSTERR`/`UINSTERR` in quadrature, or
-   keep the current definition and say so in a header card. Undecided.
-6. A polarimetric magnitude, if ever added, follows §5a (`ZPINST`, `ZP...` cards, `MAG_x`).
+### Tables
+
+* `POLSRC`, one row per beam pair at its best aperture: `id`, `x_lower`, `y_lower`, `x_upper`,
+  `y_upper`, `ra`, `dec` (NaN without astrometry), `aper_px`, `q`, `u`, `v`, `sigma_q`,
+  `sigma_u`, `sigma_v`, `p`, `p_err`, `p_debiased`, `theta`, `theta_err`, `k`, `n_pos`,
+  `sigma_fit`, `sigma_photon`, `sigma_z_photon`, `flux_e`, `flux_o` (means over the positions),
+  `snr`, `flags`, `r_centre`, `target`. The best aperture has the smallest
+  `max(p_err without QINSTERR/UINSTERR, sigma_photon)` among those without edge, saturation or
+  contamination flags (among all if every one is flagged).
+* `POLAPER`: the same Stokes columns for every pair x aperture (`id`, `aper_px`).
+* `POLFRAME`, one row per input frame: `position`, `psi`, `dx`, `dy`, `raw_name`, `product_path`,
+  `rawfile` (`primary_table.FILENAME`, the input's `RAWFILE`), `product_uuid` (the input
+  `_proc.fits` `PRODUUID`), `exptime` (s), `used`.
+* `POLPOS`, one row per pair x aperture x measured frame: `id`, `aper_px`, `frame` (0-based row
+  of `POLFRAME`), `position`, `psi`, `flux_e`, `err_e`, `flux_o`, `err_o` (sky-subtracted, unit
+  `FLUXUNIT`, total per exposure), `z` (NaN where unusable), `in_k` (the position is one of those
+  that determine `k`), `flags` (both beams), `sky_e`, `sky_o` (per pixel). `TUNIT` of the fluxes
+  is `ct` for electrons (FITS has no electron unit) and `adu` for ADU.
+
+There are no polarimetric magnitudes and no zero point: the fluxes are not calibrated.
+
+### Recomputing the Stokes values
+
+For one `id` and `aper_px`, take the `POLPOS` rows with finite fluxes and errors and
+`flux_e, flux_o > 0` (`n_pos` of them; `z` is NaN elsewhere), with `k` of the `POLAPER` row:
+
+    z_i = (flux_e - k flux_o) / (flux_e + k flux_o)
+    X_i = (cos 4psi, sin 4psi)                              RETARDER = half
+    X_i = (cos^2 2psi, sin 2psi cos 2psi, -sin 2psi)        RETARDER = quarter
+    (q_raw, u_raw[, v]) = pinv(X) z                         (least squares)
+
+`k` solves `k = (sum flux_e / sum flux_o) (1 - <m>) / (1 + <m>)` over the `in_k` rows, with
+`m_i = X_i . (q_raw, u_raw[, v])` and `<m>` weighted by `flux_e / k + flux_o` (tolerance 1e-6 in
+`ln k`). Errors:
+
+    var_z_i  = (2k / (flux_e + k flux_o)^2)^2 ((flux_o err_e)^2 + (flux_e err_o)^2)
+    C_photon = pinv(X) diag(var_z) pinv(X)^T
+    dof      = n_pos - (2 or 3 parameters) - (1 if flags has INCOMPLETE_CYCLE (16) else 0)
+    C        = sum((z - X . params)^2) / dof * pinv(X) pinv(X)^T      (C_photon when dof <= 0)
+    sigma_q, sigma_u[, sigma_v] = sqrt(diag C)
+    sigma_photon = sqrt((C_photon[0,0] + C_photon[1,1]) / 2)
+
+Correction and derived values (`v` has no instrumental correction):
+
+    q = q_raw - QINST                    u = u_raw - UINST
+    p = hypot(q, u)
+    s_q = hypot(sigma_q, QINSTERR or 0)  s_u = hypot(sigma_u, UINSTERR or 0)
+    p_err = hypot(q s_q, u s_u) / p                       ((s_q + s_u)/2 when p = 0)
+    p_debiased = sqrt(p^2 - p_err^2) if p > p_err else 0
+    theta = (THETA0 + POLSIGN * atan2(u, q) / 2) mod 180  (atan2 in degrees)
+    theta_err = 28.65 p_err / p if p > p_err else 51.96
+
+`sigma_q`, `sigma_u` are statistical only; `p_err` (and so `p_debiased`, `theta_err`) includes the
+instrumental uncertainties. `TH0ERR` is a rotation common to all angles and is not in
+`theta_err`. Only `theta` is rotated: `q`, `u` stay in the instrument frame, and the measured
+values are `q + QINST`, `u + UINST`.
+
+A failed attempt never replaces a product whose `STATUS` is `OK` (§1, §2.3).
 
 ## 6. Delivery protocol
 
