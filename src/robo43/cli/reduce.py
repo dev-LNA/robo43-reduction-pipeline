@@ -65,6 +65,12 @@ from robo43.memory import (
     release_memory,
     safe_worker_count,
 )
+from robo43.products.delivery import (
+    delivery_enabled,
+    guard_stage_paths,
+    restore_masters,
+    seal_masters,
+)
 from robo43.products.failflag import FailFlag
 from robo43.products.versioning import archive_catalog, new_uuid, read_uuid, write_versioned
 from robo43.reduce.changelog import append_change_log
@@ -477,6 +483,18 @@ def _first_readable_header(paths: list[Path]) -> Any:
     return None
 
 
+def _input_night(first_input: Path, paths: list[Path]) -> str:
+    """The one ``YYYYMMDD`` folder the inputs come from (names the staging directory)."""
+    if first_input.is_dir() and parse_night_dirname(first_input.name):
+        return first_input.name
+    nights = {p.resolve().parent.name for p in paths}
+    nights = {n for n in nights if parse_night_dirname(n)}
+    if len(nights) != 1:
+        msg = "cannot tell the night of the inputs from their folders: give --outdir"
+        raise ConfigError(msg)
+    return nights.pop()
+
+
 def _run(args: argparse.Namespace) -> int:
     ledger = _RunLedger()
     try:
@@ -546,6 +564,17 @@ def _reduce(args: argparse.Namespace, ledger: _RunLedger) -> int:
     except Exception as exc:
         logger.error("failed to resolve instrument profile: %s", exc)
         return 2
+
+    if delivery_enabled(settings):
+        if args.outdir is None and settings.paths.outdir is None:
+            night = _input_night(first_input, all_paths)
+            outdir_path = settings.delivery.staging_root / profile.name / night
+            ledger.outdir = outdir_path
+            if args.calibdir is None and settings.paths.calibdir is None:
+                calibdir_path = outdir_path / "calib"
+        guard_stage_paths(settings, reads=[outdir_path, calibdir_path])
+        if not args.dry_run:
+            restore_masters(settings, calibdir_path)
 
     # Parse metadata overrides
     overrides = None
@@ -1389,6 +1418,8 @@ def _reduce_metas(
 
     # Compose the static bad-pixel mask (hot from darks, cold from flats)
     _compose_static_mask(calibdir_path, settings)
+    # With delivery on, products name the archive form of each master.
+    seal_masters(settings, calibdir_path)
 
     # Load calibration set
     try:

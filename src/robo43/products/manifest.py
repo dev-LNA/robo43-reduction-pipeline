@@ -44,6 +44,7 @@ __all__ = [
     "SCHEMA",
     "archive_manifest",
     "build_manifest",
+    "write_manifest",
 ]
 
 logger = logging.getLogger(__name__)
@@ -56,9 +57,9 @@ MANIFEST_ARCHIVE = "manifests"
 #: Header cards of contract section 4 copied into each frame entry's ``metrics``.
 METRIC_CARDS: tuple[str, ...] = (
     # reduction
-    "PIPEVER", "PIPEGIT", "PIPECFG", "PIPEDATE", "INSTPROF", "INSTPVER", "MEDRAW", "MEDBIAS",
-    "MEDDARK", "MEDFLAT", "MEDCOSM", "GAINVAL", "GAINSRC", "GAINRN", "OSCANLVL", "TRIMREG",
-    "DARKMETH", "DARKSCL", "CRREJ", "CRNPIX", "CRFRAC", "CALFBACK", "BUNIT",
+    "PIPEVER", "PIPEGIT", "PIPECFG", "PIPEDATE", "INSTPROF", "INSTPVER", "INSTPSHA", "MEDRAW",
+    "MEDBIAS", "MEDDARK", "MEDFLAT", "MEDCOSM", "GAINVAL", "GAINSRC", "GAINRN", "OSCANLVL",
+    "TRIMREG", "DARKMETH", "DARKSCL", "CRREJ", "CRNPIX", "CRFRAC", "CALFBACK", "BUNIT",
     # astrometry
     "ASTRSOLV", "ASTRFAIL", "ASTRRMS", "ASTRNMAT", "ASTRNSRC", "ASTRSCL", "ASTRSIP",
     "ASTRSERI", "ASTRSOFT", "ASTRSFTV", "WCSSRC",
@@ -737,7 +738,13 @@ def build_manifest(
         "sequences": _sequence_entries(night_dir),
         "superseded": _superseded_entries(night_dir),
     }
+    final = write_manifest(night_dir, manifest)
+    logger.info("wrote %s (%d frame(s), %d master(s))", final, len(built), len(masters))
+    return final
 
+
+def write_manifest(night_dir: Path, manifest: Mapping[str, Any]) -> Path:
+    """Keep the night's previous manifest and write ``manifest`` by atomic rename."""
     night_dir.mkdir(parents=True, exist_ok=True)
     archive_manifest(night_dir)
     final = night_dir / MANIFEST_NAME
@@ -751,5 +758,4 @@ def build_manifest(
         staged.replace(final)
     finally:
         staged.unlink(missing_ok=True)
-    logger.info("wrote %s (%d frame(s), %d master(s))", final, len(built), len(masters))
     return final

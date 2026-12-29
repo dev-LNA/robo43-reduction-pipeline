@@ -70,6 +70,7 @@ from robo43.products.catalog import (
     flux_unit_from_bunit,
     photometry_cards,
 )
+from robo43.products.delivery import guard_stage_paths
 from robo43.products.dq import DQ_DTYPE, dq_bintable
 from robo43.products.failflag import PHOTOMETRY_BITS, FailFlag, flag_names
 
@@ -585,6 +586,11 @@ def _run(args: argparse.Namespace) -> int:
         return 2
 
     outdir = Path(args.outdir) if args.outdir else None
+    guard_stage_paths(
+        settings,
+        reads=[*paths, *([outdir] if outdir else [])],
+        in_place=paths if args.in_place else (),
+    )
     if outdir is not None:
         outdir.mkdir(parents=True, exist_ok=True)
 

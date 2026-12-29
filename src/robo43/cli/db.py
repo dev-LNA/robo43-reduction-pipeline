@@ -22,8 +22,9 @@ from typing import TYPE_CHECKING, Any
 from robo43.cli.common import add_common_arguments, configure_from_args
 from robo43.cli.registry import Subcommand, register
 from robo43.db.session import make_engine, require_sqlalchemy
-from robo43.exceptions import DatabaseError
+from robo43.exceptions import ConfigError, DatabaseError, DeliveryError
 from robo43.instruments.profile import resolve_profile
+from robo43.products.delivery import SCIENCE_STAGES, code_problems, delivery_enabled
 
 if TYPE_CHECKING:
     from robo43.config import Settings
@@ -86,7 +87,22 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
 
     run = _add_action(actions, "run", "Process a selection, write its manifests.", _process)
     _add_selection(run)
-    run.add_argument("--outroot", required=True, help="one sub-directory per night is made here")
+    run.add_argument(
+        "--outroot",
+        default=None,
+        help="one sub-directory per night is made here (required unless delivery.archive_root "
+        "is set: then <delivery.staging_root>/<instrument>)",
+    )
+    run.add_argument(
+        "--allow-unfrozen",
+        action="store_true",
+        help="deliver with uncommitted or unpushed code (tests only; manifest 'frozen': false)",
+    )
+    run.add_argument(
+        "--force-replace",
+        action="store_true",
+        help="deliver over a product also when the new version lost calibration or astrometry",
+    )
     run.add_argument("--stages", default="reduce,astrometry,photometry")
     run.add_argument("--rms-max", type=float, default=None, help="passed to astrometry")
 
@@ -169,6 +185,24 @@ def _stage_flags(args: argparse.Namespace, instrument: str, settings: Settings) 
     return [*flags, "--instrument", instrument]
 
 
+def _check_outroot(args: argparse.Namespace, settings: Settings) -> None:
+    """``--outroot`` without delivery; with it the staging area, and no per-run astrometry."""
+    if not delivery_enabled(settings):
+        if args.outroot is None:
+            msg = "--outroot is required (or set delivery.archive_root)"
+            raise ConfigError(msg)
+        return
+    if args.outroot is not None:
+        msg = "delivery.archive_root is set: the run works in delivery.staging_root, drop --outroot"
+        raise ConfigError(msg)
+    if args.rms_max is not None:
+        msg = (
+            "--rms-max is not in PIPECFG: for a delivery use "
+            "--set astrometry.rms_max_arcsec=VALUE"
+        )
+        raise ConfigError(msg)
+
+
 def _init(args: argparse.Namespace, settings: Settings) -> int:
     from robo43.db.models import create_tables
 
@@ -209,7 +243,11 @@ def _process(args: argparse.Namespace, settings: Settings) -> int:
     from robo43.db.run import execute_run, parse_stages, plan_commands
 
     stages = parse_stages(args.stages)
+    delivering = delivery_enabled(settings)
+    _check_outroot(args, settings)
     selection = _selection(args, settings)
+    if delivering:
+        selection["outroot"] = settings.delivery.archive_root
     engine = make_engine(settings)
     try:
         frames = select_raw(engine, settings, **selection)
@@ -218,22 +256,33 @@ def _process(args: argparse.Namespace, settings: Settings) -> int:
             return 0
         instrument = _profile_name(args.instrument, frames)
         common = _stage_flags(args, instrument, settings)
+        outroot = args.outroot
+        if delivering:
+            outroot = settings.delivery.staging_root / resolve_profile(name=instrument).name
         if args.dry_run:
             for night, stage, command in plan_commands(
-                frames, args.outroot, stages, common=common, rms_max=args.rms_max
+                frames, outroot, stages, common=common, rms_max=args.rms_max
             ):
                 print(f"[{night} {stage}] {shlex.join(command)}")
             return 0
+        # Better to refuse before processing than after.
+        if delivering and not args.allow_unfrozen and set(stages) & set(SCIENCE_STAGES):
+            problems = code_problems()
+            if problems:
+                msg = "cannot deliver unfrozen code: " + "; ".join(problems)
+                raise DeliveryError(msg)
         result = execute_run(
             settings,
             frames,
-            outroot=args.outroot,
+            outroot=outroot,
             stages=stages,
             instrument=instrument,
             common=common,
             rms_max=args.rms_max,
             clobber=settings.runtime.clobber,
             command=shlex.join(["robo43", *sys.argv[1:]]),
+            allow_unfrozen=args.allow_unfrozen,
+            force_replace=args.force_replace,
         )
     finally:
         engine.dispose()

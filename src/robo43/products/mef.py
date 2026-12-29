@@ -26,6 +26,7 @@ import numpy as np
 from astropy.io import fits
 from astropy.table import Table
 
+from robo43.calib.seal import sealed_form
 from robo43.io.fits_io import write_fits
 from robo43.products.dq import DQ_DTYPE, dq_bintable
 from robo43.products.weight import weight_header_cards
@@ -181,6 +182,8 @@ def calibration_cards(
     if profile is not None:
         cards.append(("INSTPROF", profile.name, "instrument profile name"))
         cards.append(("INSTPVER", profile.version, "instrument profile version"))
+        if profile.sha256 is not None:
+            cards.append(("INSTPSHA", profile.sha256, ""))
 
     # A *skipped* master is recorded as the literal string "NONE" -- it was
     # deliberately not applied, which is different from a metric that simply
@@ -193,8 +196,9 @@ def calibration_cards(
     )
     for path, keyword, comment in masters:
         if path is not None:
-            cards.append((keyword, Path(path).name, f"{comment} used"))
-            cards.append(("HISTORY", f"{keyword} sha256={sha256_file(path)}", ""))
+            named = sealed_form(path)
+            cards.append((keyword, named.name, f"{comment} used"))
+            cards.append(("HISTORY", f"{keyword} sha256={sha256_file(named)}", ""))
         else:
             cards.append((keyword, "NONE", f"no {comment} applied"))
 

@@ -39,6 +39,7 @@ from robo43.polarimetry.stage import (
     product_path,
     reference_offsets,
 )
+from robo43.products.delivery import guard_stage_paths
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -140,6 +141,7 @@ def _run(args: argparse.Namespace) -> int:
         logger.error("no _proc.fits files found among %s", args.inputs)
         return 2
     outdir = Path(args.outdir).resolve()
+    guard_stage_paths(settings, reads=[*paths, outdir])
 
     frames = _read_frames(paths, args.instrument, pol.retarder_cam1)
     sequences, rejected = group_cam1(

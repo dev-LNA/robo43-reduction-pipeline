@@ -8,8 +8,10 @@ import logging
 from pathlib import Path
 from typing import Any
 
+from robo43.cli.common import settings_from_args
 from robo43.cli.registry import Subcommand, register
 from robo43.exceptions import ConfigError
+from robo43.products.delivery import guard_stage_paths
 from robo43.products.manifest import build_manifest
 
 __all__ = ["SUBCOMMAND"]
@@ -51,6 +53,8 @@ def _run(args: argparse.Namespace) -> int:
     if not night_dir.is_dir():
         logger.error("not a directory: %s", night_dir)
         return 2
+    # An archive manifest is written by delivery; rebuilding it would lose its frames.
+    guard_stage_paths(settings_from_args(args), reads=[night_dir])
     info = _run_info(args.run_info) if args.run_info else {}
     if args.source_schema:
         info["source_schema"] = args.source_schema

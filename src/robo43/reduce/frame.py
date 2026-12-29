@@ -45,6 +45,7 @@ import numpy as np
 
 from robo43.calib.masks import minimal_mask, nonlinearity_mask, saturation_mask
 from robo43.calib.overscan import apply_overscan, trim_to_science
+from robo43.calib.seal import sealed_form
 from robo43.products.dq import DQ, DQ_DTYPE
 from robo43.products.failflag import FailFlag, status_from_flags
 from robo43.products.mef import ReducedProduct, calibration_cards
@@ -294,7 +295,7 @@ def reduce_frame(
                 data = data - calib.bias
                 steps_applied.append("bias")
                 header_cards.append(
-                    ("BIASFIL", calib.bias_path.name, "master bias used")
+                    ("BIASFIL", sealed_form(calib.bias_path).name, "master bias used")
                 )
                 if calib.bias_fallback:
                     header_cards.append(
@@ -303,7 +304,11 @@ def reduce_frame(
                 if calib.bias_path is not None:
                     from robo43.provenance import sha256_file
                     header_cards.append(
-                        ("HISTORY", f"BIASFIL sha256={sha256_file(calib.bias_path)}", "")
+                        (
+                            "HISTORY",
+                            f"BIASFIL sha256={sha256_file(sealed_form(calib.bias_path))}",
+                            "",
+                        )
                     )
         except Exception as e:
             logger.error("bias subtraction failed: %s", e)
@@ -362,6 +367,11 @@ def reduce_frame(
             ("DARKMETH", "none", "Dark selection method"),
         ]
 
+    if dark_path is not None:
+        dark_cards = [
+            (key, sealed_form(dark_path).name if key == "DARKFIL" else value, comment)
+            for key, value, comment in dark_cards
+        ]
     header_cards.extend(dark_cards)
     header_cards.append(
         ("MEDDARK", float(np.nanmedian(data)), "median after dark subtraction (ADU)")
@@ -476,7 +486,7 @@ def reduce_frame(
             del safe_flat
 
             steps_applied.append("flat")
-            header_cards.append(("FLATFIL", flat_path.name, "master flat used"))
+            header_cards.append(("FLATFIL", sealed_form(flat_path).name, "master flat used"))
             if calib.flat_fallback.get(meta.filter, False):
                 header_cards.append(
                     (
@@ -488,7 +498,7 @@ def reduce_frame(
             if flat_path is not None:
                 from robo43.provenance import sha256_file
                 header_cards.append(
-                    ("HISTORY", f"FLATFIL sha256={sha256_file(flat_path)}", "")
+                    ("HISTORY", f"FLATFIL sha256={sha256_file(sealed_form(flat_path))}", "")
                 )
         except Exception as e:
             logger.error("flat fielding failed: %s", e)
@@ -522,7 +532,8 @@ def reduce_frame(
             if calib.mask.dq.shape == dq.shape:
                 dq = dq | calib.mask.dq.astype(DQ_DTYPE)
                 steps_applied.append("mask")
-                header_cards.append(("MASKFIL", "mask.fits", "bad-pixel mask used"))
+                mask_name = sealed_form(calib.mask_path).name if calib.mask_path else "mask.fits"
+                header_cards.append(("MASKFIL", mask_name, "bad-pixel mask used"))
             else:
                 logger.error("mask shape %s does not match frame shape %s",
                            calib.mask.dq.shape, dq.shape)

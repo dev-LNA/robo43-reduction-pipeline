@@ -36,6 +36,7 @@ from robo43.io.fits_io import iter_fits_files, read_header, write_fits
 from robo43.io.headers import normalise_radec
 from robo43.logging_setup import log_listener, worker_log_config
 from robo43.memory import STAGE_BYTES_PER_PIXEL, log_peak_rss_summary, release_memory, safe_worker_count
+from robo43.products.delivery import guard_stage_paths
 from robo43.products.dq import DQ_DTYPE
 
 if TYPE_CHECKING:
@@ -377,6 +378,11 @@ def _run(args: argparse.Namespace) -> int:
         return 2
 
     outdir = Path(args.outdir) if args.outdir else None
+    guard_stage_paths(
+        settings,
+        reads=[*paths, *([outdir] if outdir else [])],
+        in_place=paths if args.in_place else (),
+    )
     if outdir is not None:
         outdir.mkdir(parents=True, exist_ok=True)
 

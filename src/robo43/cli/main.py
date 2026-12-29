@@ -48,6 +48,7 @@ SUBCOMMAND_MODULES: tuple[str, ...] = (
     "status",
     "requeue",
     "db",
+    "deliver",
     "manifest",
     "config",
 )

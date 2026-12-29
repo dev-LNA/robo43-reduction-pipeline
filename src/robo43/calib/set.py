@@ -39,6 +39,7 @@ from astropy.io import fits
 from robo43.calib.dark import DarkEntry, DarkSelection, select_dark
 from robo43.calib.gain import DEFAULT_GAIN_MEASUREMENTS_NAME, GainMeasurement, GainMeasurementSet
 from robo43.calib.masks import MaskSet
+from robo43.calib.seal import sealed_form
 from robo43.products.versioning import master_uuid
 from robo43.provenance import sha256_file
 
@@ -378,7 +379,7 @@ class CalibrationSet:
             return ("NONE", "NONE", False)
         if path not in self._identity:
             try:
-                sha = sha256_file(path)
+                sha = sha256_file(sealed_form(path))
                 borrowed = bool(fits.getheader(path, 0).get("CALFBACK", False))
                 self._identity[path] = (master_uuid(path, sha), sha, borrowed)
             except Exception as e:

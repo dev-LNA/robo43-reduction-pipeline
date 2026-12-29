@@ -11,13 +11,14 @@ the same name.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 import os
 import statistics
 import tomllib
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -258,6 +259,10 @@ class InstrumentProfile:
     # rms_max_arcsec``).  It replaces the built-in default of astrometry.rms_max_arcsec
     # only; a user-set value wins (see Settings.astrometry_for).
     rms_max_arcsec: float | None = None
+    # The file the profile was loaded from and its sha256 (card ``INSTPSHA``): delivery keeps a
+    # copy of it.  None for an inline profile.
+    path: Path | None = None
+    sha256: str | None = None
 
     def canonical_filter(self, raw: str | None) -> str | None:
         """Map a raw ``FILTER`` header value onto its canonical name."""
@@ -730,15 +735,16 @@ def load_profile_file(
     """Load and validate an instrument profile TOML file."""
     path = Path(path)
     try:
-        with path.open("rb") as handle:
-            data = tomllib.load(handle)
+        content = path.read_bytes()
+        data = tomllib.loads(content.decode("utf-8"))
     except OSError as exc:
         msg = f"cannot read instrument profile {path}: {exc}"
         raise ConfigError(msg) from exc
     except tomllib.TOMLDecodeError as exc:
         msg = f"malformed TOML in {path}: {exc}"
         raise ConfigError(msg) from exc
-    return _profile_from_toml_dict(data, path_for_errors=str(path), source=source)
+    profile = _profile_from_toml_dict(data, path_for_errors=str(path), source=source)
+    return replace(profile, path=path, sha256=hashlib.sha256(content).hexdigest())
 
 
 def available_profiles() -> dict[str, Path]:

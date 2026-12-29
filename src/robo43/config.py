@@ -45,6 +45,7 @@ __all__ = [
     "CoaddSettings",
     "ColourSettings",
     "DatabaseSettings",
+    "DeliverySettings",
     "DiagnosticsSettings",
     "ForcedSettings",
     "PathSettings",
@@ -546,6 +547,23 @@ class DatabaseSettings:
 
 
 @dataclass(frozen=True, slots=True)
+class DeliverySettings:
+    """Staged delivery (:mod:`robo43.products.delivery`, contract section 6).
+
+    Locations and packaging only, so deliberately **not** part of ``PIPECFG``.
+    """
+
+    #: The stages work in ``<staging_root>/<instrument>/<night>``.
+    staging_root: Path = Path("/ssdsto1/data/tmp/robo43-staging")
+    #: Permanent storage; unset: nothing is staged, compressed or moved.
+    archive_root: Path | None = None
+    #: Tag the delivering commit ``deliver/<sha>`` and push the tag to ``origin``.
+    tag: bool = True
+    #: Copy the masters of the night's last delivery back into staging before a re-run.
+    reuse_masters: bool = True
+
+
+@dataclass(frozen=True, slots=True)
 class ServiceSettings:
     """Long-running mode (phase 8)."""
 
@@ -618,6 +636,7 @@ class Settings:
     colour: ColourSettings = field(default_factory=ColourSettings)
     diagnostics: DiagnosticsSettings = field(default_factory=DiagnosticsSettings)
     db: DatabaseSettings = field(default_factory=DatabaseSettings)
+    delivery: DeliverySettings = field(default_factory=DeliverySettings)
     service: ServiceSettings = field(default_factory=ServiceSettings)
     targets: TargetSettings = field(default_factory=TargetSettings)
     runtime: RuntimeSettings = field(default_factory=RuntimeSettings)
@@ -658,6 +677,11 @@ class Settings:
         idempotency key does the right thing.  Keys in :data:`HASH_OMIT_IF_DEFAULT`
         are left out while they keep their default value.
         """
+        blob = json.dumps(self.hashed_payload(), sort_keys=True, default=str)
+        return hashlib.sha256(blob.encode()).hexdigest()[:16]
+
+    def hashed_payload(self) -> dict[str, Any]:
+        """Exactly what :meth:`config_hash` digests: the science sections."""
         payload = self.to_dict()
         hashed = {
             name: dict(payload[name]) if isinstance(payload[name], dict) else payload[name]
@@ -666,21 +690,24 @@ class Settings:
         for (section, key), default in HASH_OMIT_IF_DEFAULT.items():
             if isinstance(hashed.get(section), dict) and hashed[section].get(key) == default:
                 del hashed[section][key]
-        blob = json.dumps(hashed, sort_keys=True, default=str)
-        return hashlib.sha256(blob.encode()).hexdigest()[:16]
+        return hashed
 
     def polarimetry_config_hash(self) -> str:
         """Short digest of ``[polarimetry]`` plus :meth:`config_hash` (card ``POLCFG``)."""
-        section = dict(self.to_dict()["polarimetry"])
-        for (name, key), default in HASH_OMIT_IF_DEFAULT.items():
-            if name == "polarimetry" and section.get(key) == default:
-                del section[key]
         blob = json.dumps(
-            {"PIPECFG": self.config_hash(), "polarimetry": section},
+            {"PIPECFG": self.config_hash(), "polarimetry": self.polarimetry_payload()},
             sort_keys=True,
             default=str,
         )
         return hashlib.sha256(blob.encode()).hexdigest()[:16]
+
+    def polarimetry_payload(self) -> dict[str, Any]:
+        """The ``[polarimetry]`` values :meth:`polarimetry_config_hash` digests."""
+        section = dict(self.to_dict()["polarimetry"])
+        for (name, key), default in HASH_OMIT_IF_DEFAULT.items():
+            if name == "polarimetry" and section.get(key) == default:
+                del section[key]
+        return section
 
     def replace(self, **sections: Any) -> Settings:
         return dataclasses.replace(self, **sections)
@@ -698,6 +725,7 @@ _SECTIONS: dict[str, type] = {
     "colour": ColourSettings,
     "diagnostics": DiagnosticsSettings,
     "db": DatabaseSettings,
+    "delivery": DeliverySettings,
     "service": ServiceSettings,
     "targets": TargetSettings,
     "runtime": RuntimeSettings,
@@ -955,6 +983,15 @@ def _validate(settings: Settings) -> None:
         if value not in allowed:
             msg = f"{where}: {value!r} is not one of {allowed}"
             raise ConfigError(msg)
+    staging, archive = settings.delivery.staging_root, settings.delivery.archive_root
+    if not staging.is_absolute() or (archive is not None and not archive.is_absolute()):
+        msg = "delivery.staging_root and delivery.archive_root must be absolute paths"
+        raise ConfigError(msg)
+    if archive is not None and (
+        archive.is_relative_to(staging) or staging.is_relative_to(archive)
+    ):
+        msg = "delivery.staging_root and delivery.archive_root must not contain one another"
+        raise ConfigError(msg)
     if settings.runtime.nprocs < 1:
         msg = "runtime.nprocs must be >= 1"
         raise ConfigError(msg)

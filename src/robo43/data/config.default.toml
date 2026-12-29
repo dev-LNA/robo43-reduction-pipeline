@@ -254,6 +254,18 @@ schema_reduced = "reduced"
 calib_pool_from_db = false
 loader_command = ""
 
+[delivery]
+# Staged delivery (contract section 6). Not part of the PIPECFG hash. With archive_root set,
+# the stages work in <staging_root>/<instrument>/<night> and `db run` / `robo43 deliver` move
+# the finished night to <archive_root>/<instrument>/<night>. Unset: nothing is moved.
+staging_root = "/ssdsto1/data/tmp/robo43-staging"
+# archive_root = "/path/to/permanent/storage"
+# Tag the delivering commit deliver/<sha> and push the tag to origin.
+tag = true
+# Copy the masters of the night's last delivery back into staging before a re-run; false
+# builds them again.
+reuse_masters = true
+
 [service]
 settle_seconds = 10.0
 rescan_seconds = 300.0

@@ -28,6 +28,7 @@ from astropy.wcs import WCS, FITSFixedWarning
 from sqlalchemy import delete, or_, select, update
 
 import robo43
+from robo43.calib.seal import working_name
 from robo43.db.models import INSTMODES, MODE_TABLES, PROC_STATUSES, build_metadata, reduced_tables
 from robo43.db.query import RawFrame, frames_by_path, night_of, raw_tables
 from robo43.exceptions import DatabaseError
@@ -120,7 +121,7 @@ def _master_name(value: Any) -> str | None:
     text = _str(value)
     if text is None or text.lower() in ("none", "applied"):
         return None
-    return Path(text).name
+    return working_name(Path(text).name)
 
 
 def _timestamp(value: Any) -> datetime | None:

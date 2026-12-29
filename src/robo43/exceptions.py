@@ -8,11 +8,15 @@ control flow depend on the ``TypeError`` the caller hits later, and is banned.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 __all__ = [
     "AstrometryError",
     "CalibrationError",
     "ConfigError",
     "DatabaseError",
+    "DeliveryError",
+    "DeliveryRefused",
     "DetectionError",
     "ExternalToolError",
     "MetadataError",
@@ -66,6 +70,21 @@ class ProductError(Robo43Error):
 
 class DatabaseError(Robo43Error):
     """Database connection, query, or ingest failure."""
+
+
+class DeliveryError(Robo43Error):
+    """A night cannot be delivered to the archive, or a delivered file does not verify."""
+
+
+class DeliveryRefused(DeliveryError):
+    """Part of a night was not delivered: it would lose a delivered calibration.
+
+    ``manifest`` is the archive manifest of what was delivered, or None.
+    """
+
+    def __init__(self, message: str, manifest: Path | None = None) -> None:
+        super().__init__(message)
+        self.manifest = manifest
 
 
 class ExternalToolError(Robo43Error):

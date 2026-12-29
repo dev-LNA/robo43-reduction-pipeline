@@ -203,7 +203,13 @@ def delivered_frames(
     paths: set[str] = set()
     names: set[tuple[str | None, str]] = set()
     root = Path(outroot)
-    found = [*root.glob(f"*/{MANIFEST_NAME}"), *root.glob(f"*/{MANIFEST_ARCHIVE}/*.json")]
+    # The archive of delivered nights is one level deeper: <archive_root>/<instrument>/<night>.
+    archive = settings.delivery.archive_root
+    night = "*/*" if archive is not None and root == archive else "*"
+    found = [
+        *root.glob(f"{night}/{MANIFEST_NAME}"),
+        *root.glob(f"{night}/{MANIFEST_ARCHIVE}/*.json"),
+    ]
     for path in sorted(found):
         try:
             manifest = json.loads(path.read_text())

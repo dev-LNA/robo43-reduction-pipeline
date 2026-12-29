@@ -5,6 +5,10 @@ path run the same code.  Each night ``N`` goes to ``OUT = ROOT/N`` with masters 
 ``OUT/calib`` and one log per stage in ``OUT/logs``.  Nothing is written to the database:
 ``OUT/manifest.json`` (``docs/CONTRACT_lnapgdb.md``) is what lnapgdb loads, through
 ``db.loader_command`` when that is set.  ``start_run``/``finish_run`` serve ``db ingest``.
+
+With ``delivery.archive_root`` set, ``ROOT`` is ``<delivery.staging_root>/<instrument>`` and a
+night whose stages reached photometry or polarimetry is delivered to the archive
+(:mod:`robo43.products.delivery`); only the delivered manifest goes to the loader.
 """
 
 from __future__ import annotations
@@ -28,8 +32,9 @@ import robo43
 from robo43.cli.reduce import proc_filename
 from robo43.db.ingest import STATUS_CSV, IngestSummary, read_status_csv, settings_provenance
 from robo43.db.models import build_metadata, reduced_tables
-from robo43.exceptions import ConfigError, DatabaseError
+from robo43.exceptions import ConfigError, DatabaseError, DeliveryRefused
 from robo43.instruments.profile import resolve_profile
+from robo43.products.delivery import SCIENCE_STAGES, deliver_night, delivery_enabled
 from robo43.products.manifest import MANIFEST_NAME, archive_manifest, build_manifest
 
 if TYPE_CHECKING:
@@ -298,6 +303,40 @@ def _utc_now() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _check_delivered(
+    settings: Settings,
+    root: Path,
+    groups: Mapping[str, Sequence[RawFrame]],
+    stages: Sequence[str],
+    *,
+    clobber: bool,
+) -> None:
+    """Refuse to silently replace a delivered frame, or to re-run one without ``reduce``."""
+    archive = settings.delivery.archive_root / root.name
+    delivered = [
+        (night, f.raw_path)
+        for night, group in groups.items()
+        for f in group
+        if (archive / night / f"{proc_filename(f.raw_path)}.fz").is_file()
+    ]
+    if "reduce" not in stages:
+        unstaged = [
+            raw for night, raw in delivered if not (root / night / proc_filename(raw)).is_file()
+        ]
+        if unstaged:
+            msg = (
+                f"{len(unstaged)} frame(s) are delivered (first: {unstaged[0]}): a re-run "
+                "starts from the raw frame, include reduce in --stages"
+            )
+            raise DatabaseError(msg)
+    elif delivered and not clobber:
+        msg = (
+            f"{len(delivered)} frame(s) are already delivered (first: {delivered[0][1]}); use "
+            "--clobber to replace them (the delivered files are deleted)"
+        )
+        raise DatabaseError(msg)
+
+
 def execute_run(
     settings: Settings,
     frames: Sequence[RawFrame],
@@ -309,12 +348,15 @@ def execute_run(
     rms_max: float | None = None,
     clobber: bool = False,
     command: str | None = None,
+    allow_unfrozen: bool = False,
+    force_replace: bool = False,
 ) -> RunResult:
     """Process ``frames`` night by night and write each night's ``manifest.json``.
 
     Without ``clobber`` a run that would reduce onto existing products is refused before
     anything is written: ``reduce`` could not replace them, and the frames would be reported
-    as failed.
+    as failed.  With delivery on, the same holds for a frame already in the archive (delivering
+    the new version deletes the old one), and a delivered frame can only be re-run from raw.
     """
     root = Path(outroot).resolve()
     groups = group_by_night(frames)
@@ -331,6 +373,8 @@ def execute_run(
                 "--clobber, another --outroot, or 'robo43 manifest' to describe them"
             )
             raise DatabaseError(msg)
+    if delivery_enabled(settings):
+        _check_delivered(settings, root, groups, stages, clobber=clobber)
 
     profile_version = resolve_profile(name=instrument).version
     result = RunResult(status="done", n_selected=len(frames))
@@ -338,9 +382,10 @@ def execute_run(
     for night, group in groups.items():
         outdir = root / night
         started = _utc_now()
-        errors.extend(
-            _process_night(outdir, group, stages=stages, common=common, rms_max=rms_max)
+        night_errors = _process_night(
+            outdir, group, stages=stages, common=common, rms_max=rms_max
         )
+        errors.extend(night_errors)
         run_info = {
             "source_schema": settings.db.schema_raw or None,
             "started_utc": started,
@@ -371,6 +416,31 @@ def execute_run(
         result.n_ok += statuses.count("ok")
         result.n_degraded += statuses.count("degraded")
         result.n_failed += statuses.count("failed")
+        if delivery_enabled(settings):
+            complete = not night_errors and any(s in SCIENCE_STAGES for s in stages)
+            if not complete:
+                logger.warning("night %s: not delivered, the files stay in %s", night, outdir)
+                result.manifests += (manifest,)
+                continue
+            try:
+                manifest = deliver_night(
+                    outdir,
+                    settings,
+                    instrument=instrument,
+                    allow_unfrozen=allow_unfrozen,
+                    force_replace=force_replace,
+                )
+            except DeliveryRefused as exc:
+                errors.append(str(exc))
+                if exc.manifest is None:
+                    result.manifests += (manifest,)
+                    continue
+                manifest = exc.manifest  # the rest was delivered: load it
+            except Exception as exc:
+                logger.exception("night %s: not delivered", night)
+                errors.append(f"night {night}: not delivered: {exc}")
+                result.manifests += (manifest,)
+                continue
         result.manifests += (manifest,)
         call_loader(settings.db.loader_command, manifest)
 
