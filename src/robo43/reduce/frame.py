@@ -549,6 +549,21 @@ def reduce_frame(
             logger.error("minimal mask fallback failed: %s", e)
             steps_skipped.append("mask")
 
+    # The profile's static defective columns, with or without mask.fits.
+    static_columns = profile.calib.bad_columns
+    if static_columns:
+        if dq.shape == profile.calib.bad_column_shape:
+            for x, first_row, last_row in static_columns:
+                dq[first_row : last_row + 1, x] |= int(DQ.BAD_COLUMN)
+            header_cards.append(
+                ("NBADCOL", len(static_columns), "profile bad-column segments flagged")
+            )
+        else:
+            logger.warning(
+                "profile bad columns not applied: frame shape %s is not %s",
+                dq.shape, profile.calib.bad_column_shape,
+            )
+
     # --- Step 7: Cosmic-Ray Rejection ---
     # `data` is already in whatever unit Step 4 left it in (electron if gain
     # was applied there, ADU otherwise); `in_electrons` and `saturation`

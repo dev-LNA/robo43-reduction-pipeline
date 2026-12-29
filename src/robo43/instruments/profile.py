@@ -128,6 +128,12 @@ class InstrumentCalibOptions:
     so calibrations are never mixed or applied across configurations. In a
     configuration without any bias frame the darks are not used either (they
     still hold the bias pedestal and must not be scaled).
+
+    ``bad_columns`` lists defective column segments of the sensor as
+    ``(x, first_row, last_row)``, 0-based and inclusive, in the reduced
+    (trimmed) frame of shape ``bad_column_shape`` = ``(rows, columns)``.
+    ``robo43 reduce`` flags them ``DQ.BAD_COLUMN`` in every frame of that
+    shape, with or without a static mask.
     """
 
     split_by_config: bool = False
@@ -142,6 +148,8 @@ class InstrumentCalibOptions:
     bias_pool_window_nights: int = 10
     bias_pool_target_frames: int = 20
     bias_pool_gain_max_frames: int = 12
+    bad_columns: tuple[tuple[int, int, int], ...] = ()
+    bad_column_shape: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -500,6 +508,33 @@ def _parse_tile_gain_pattern(
     return table
 
 
+def _parse_bad_columns(
+    raw_calib: Mapping[str, Any], origin: str
+) -> tuple[tuple[tuple[int, int, int], ...], tuple[int, int] | None]:
+    """``bad_columns`` and ``bad_column_shape`` of ``[instrument.calib]``."""
+    raw_columns = raw_calib.get("bad_columns", [])
+    raw_shape = raw_calib.get("bad_column_shape")
+    if not raw_columns and raw_shape is None:
+        return (), None
+    try:
+        rows, width = (int(v) for v in raw_shape)
+        columns = tuple((int(x), int(y0), int(y1)) for x, y0, y1 in raw_columns)
+    except (TypeError, ValueError) as exc:
+        msg = (
+            f"{origin}: [instrument.calib] bad_columns needs [x, first_row, last_row] "
+            "entries and bad_column_shape = [rows, columns]"
+        )
+        raise ConfigError(msg) from exc
+    for x, y0, y1 in columns:
+        if not (0 <= x < width and 0 <= y0 <= y1 < rows):
+            msg = (
+                f"{origin}: [instrument.calib] bad_columns entry [{x}, {y0}, {y1}] is "
+                f"outside bad_column_shape {[rows, width]}"
+            )
+            raise ConfigError(msg)
+    return columns, (rows, width)
+
+
 def _profile_from_toml_dict(
     data: dict[str, Any], *, path_for_errors: str, source: str
 ) -> InstrumentProfile:
@@ -549,6 +584,7 @@ def _profile_from_toml_dict(
     trust_header_wcs = bool(instrument.get("trust_header_wcs", True))
 
     raw_calib = instrument.get("calib", {})
+    bad_columns, bad_column_shape = _parse_bad_columns(raw_calib, path_for_errors)
     calib_options = InstrumentCalibOptions(
         split_by_config=bool(raw_calib.get("split_by_config", False)),
         flat_pool=bool(raw_calib.get("flat_pool", False)),
@@ -562,6 +598,8 @@ def _profile_from_toml_dict(
         bias_pool_window_nights=int(raw_calib.get("bias_pool_window_nights", 10)),
         bias_pool_target_frames=int(raw_calib.get("bias_pool_target_frames", 20)),
         bias_pool_gain_max_frames=int(raw_calib.get("bias_pool_gain_max_frames", 12)),
+        bad_columns=bad_columns,
+        bad_column_shape=bad_column_shape,
     )
     for _key in (
         "flat_pool_window_nights",

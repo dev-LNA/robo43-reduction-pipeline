@@ -68,6 +68,7 @@ from photutils.background import Background2D, MedianBackground
 from photutils.detection import find_peaks
 from photutils.psf import fit_fwhm
 from photutils.segmentation import (
+    SegmentationImage,
     SourceCatalog,
     deblend_sources,
     detect_sources,
@@ -111,9 +112,13 @@ __all__ = [
 #: is deliberately excluded -- see the module docstring.
 _BAD_PIXEL_FLAGS = int(DQ.SATURATED | DQ.NO_DATA | DQ.DEAD | DQ.HOT | DQ.BAD_COLUMN)
 
+#: A bad-column pixel is filled from good pixels at most this many columns away.
+_COLUMN_FILL_REACH = 8
+
 #: Stamps holding one of these are not used for the seeing estimate: a saturated
-#: or non-linear core is flat and reads far wider than the PSF.
-_FWHM_BAD_FLAGS = int(DQ.SATURATED | DQ.NONLINEAR)
+#: or non-linear core is flat and reads far wider than the PSF, and a bad
+#: column holds arbitrary values.
+_FWHM_BAD_FLAGS = int(DQ.SATURATED | DQ.NONLINEAR | DQ.BAD_COLUMN)
 _FWHM_STAMP_HALF = 12
 _FWHM_FIT_SIZE = 11
 #: Peak thresholds (sigma above the sky) tried in turn, and the star counts.
@@ -484,6 +489,31 @@ def _build_metrics(
     )
 
 
+def _fill_across_columns(image: np.ndarray, fill: np.ndarray, bad: np.ndarray) -> np.ndarray:
+    """Copy of ``image`` with the ``fill`` pixels interpolated along their rows.
+
+    Each takes the mean of the nearest good (not ``bad``, finite) pixel on
+    either side within ``_COLUMN_FILL_REACH`` columns (of one side if only one
+    has any), or 0, the sky level of a subtracted image.
+    """
+    rows, cols = np.nonzero(fill)
+    total = np.zeros(rows.size)
+    count = np.zeros(rows.size)
+    for side in (-1, 1):
+        pending = np.ones(rows.size, dtype=bool)
+        for step in range(1, _COLUMN_FILL_REACH + 1):
+            x = cols + side * step
+            idx = np.flatnonzero(pending & (x >= 0) & (x < image.shape[1]))
+            values = image[rows[idx], x[idx]]
+            usable = ~bad[rows[idx], x[idx]] & np.isfinite(values)
+            total[idx[usable]] += values[usable]
+            count[idx[usable]] += 1
+            pending[idx[usable]] = False
+    out = image.copy()
+    out[rows, cols] = np.divide(total, count, out=np.zeros_like(total), where=count > 0)
+    return out
+
+
 def measure_sources(
     sci: np.ndarray,
     err: np.ndarray,
@@ -536,6 +566,16 @@ def measure_sources(
     kernel, kernel_desc = _detection_kernel(fwhm_px, ps.detect_kernel_scale)
 
     subtracted = sci.astype(np.float64) - bkg.background
+    # Masking a bad column is not enough: the convolution spreads its values
+    # into the neighbouring columns (spurious detections), and the masked line
+    # cuts a star on it in two. Interpolate across it for detection and
+    # photometry instead, and take its pixels out of the segments afterwards.
+    column = ((dq.astype(np.int64) & int(DQ.BAD_COLUMN)) != 0) & (
+        (dq.astype(np.int64) & int(DQ.SATURATED | DQ.NO_DATA)) == 0
+    )
+    has_column = bool(column.any())
+    if has_column:
+        subtracted = _fill_across_columns(subtracted, column, bad_mask)
     convolved = convolve(subtracted, kernel)
 
     with warnings.catch_warnings():
@@ -544,12 +584,12 @@ def measure_sources(
             convolved,
             threshold=ps.detect_thresh * bkg.background_rms,
             npixels=ps.detect_minarea,
-            mask=bad_mask,
+            mask=bad_mask & ~column,
         )
 
     n_aper = len(ps.aperture_radii_arcsec)
 
-    if segm is None:
+    def no_detections() -> PhotometryResult:
         metrics = _build_metrics(
             settings=settings, profile=profile, header=header, kernel_desc=kernel_desc,
             sky_level=sky_level, sky_rms=sky_rms, fwhm_px=fwhm_px, fwhm_arcsec=fwhm_arcsec,
@@ -561,6 +601,9 @@ def measure_sources(
             fwhm_arcsec=fwhm_arcsec, sky_level=sky_level, sky_rms=sky_rms, n_sources=0,
             deblended=True,
         )
+
+    if segm is None:
+        return no_detections()
 
     # deblend_sources' watershed path imports scikit-image lazily, and only
     # when a source actually needs watershed splitting -- so this can fail well into
@@ -588,12 +631,20 @@ def measure_sources(
         segm_deblend = segm
         deblended = False
 
-    if deblended:
+    if has_column:
+        # A label may now be in two pieces, one on each side of the column.
+        labels = segm_deblend.data.copy()
+        labels[column] = 0
+        segm_deblend = SegmentationImage(labels)
+
+    if deblended or has_column:
         # deblend_minarea only bounds what rises above the saddle: a child whose whole
         # segment stays below detect_minarea is noise, not a detection.
         small = segm_deblend.labels[segm_deblend.areas < ps.detect_minarea]
         if small.size:
             segm_deblend.remove_labels(small, relabel=True)
+        if segm_deblend.nlabels == 0:
+            return no_detections()
 
     localbkg_width = int(min(50, max(5, round(2.5 * fwhm_px))))
 
@@ -709,8 +760,15 @@ def measure_sources(
         # the footprint by one pixel at the true (non-hole) segment
         # boundary, a deliberate, documented over-inclusion in exchange for
         # not silently missing saturation at a source's core.
-        seg_here_dilated = binary_dilation(seg_here, iterations=1)
-        dq_sub = dq[sl][seg_here_dilated]
+        # Next to a bad column the dilation must reach one pixel past the
+        # bounding box, or a source ending at the column is not flagged.
+        box, footprint = sl, seg_here
+        if has_column:
+            grown = tuple(slice(max(s.start - 1, 0), s.stop + 1) for s in sl)
+            if column[grown].any():
+                box, footprint = grown, segm_deblend.data[grown] == label
+        seg_here_dilated = binary_dilation(footprint, iterations=1)
+        dq_sub = dq[box][seg_here_dilated]
 
         combined = int(np.bitwise_or.reduce(dq_sub)) if dq_sub.size else 0
         imaflags_iso[i] = combined

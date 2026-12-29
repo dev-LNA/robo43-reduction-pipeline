@@ -186,6 +186,24 @@ flat_pool = true
 flat_pool_window_nights = 30
 flat_pool_target_frames = 20
 flat_master_roots = ["/mnt/sto01/T80S/reduced"]
+# Defective column segments, flagged DQ.BAD_COLUMN in every reduced frame:
+# [x, first row, last row], 0-based and inclusive, in the trimmed frame of
+# bad_column_shape = [rows, columns]. Each runs from the amplifier midline
+# (row 4616) away from it to a sharp end, as expected for a charge trap
+# between those pixels and their serial register. The pixels are cold in the
+# twilight flats only in part (mode0 G of 20250629, mode5 R of 202511-12,
+# same end rows) and garbage in science frames (20 nights, 20250407-20261027).
+# Some (669, 1667, 2043, 2534, 3278, 3963, 4135, 7477) show only in part of
+# the frames. See docs/REPORT_t80s_badcolumns_20261229.md.
+bad_column_shape = [9232, 9216]
+bad_columns = [
+    [668, 4616, 6792], [669, 4616, 6783], [815, 4616, 5235], [1067, 4616, 6720],
+    [1667, 4616, 5215], [1684, 4616, 6481], [1685, 4616, 6482], [1892, 4616, 4954],
+    [2043, 4616, 5018], [2534, 4616, 7234], [3278, 4616, 8243], [3279, 4616, 8244],
+    [3963, 4616, 6012], [4050, 4616, 4746], [4134, 1553, 4615], [4135, 1553, 4615],
+    [4435, 4616, 6575], [4994, 4616, 7294], [5594, 4616, 5874], [6417, 1903, 4615],
+    [6738, 4616, 7269], [6877, 4616, 7120], [7477, 4374, 4615], [9167, 4616, 8016],
+]
 
 [instrument.filters.gaia_xp]
 # GaiaXPy PhotometricSystem.JPLUS band names (confirmed against the

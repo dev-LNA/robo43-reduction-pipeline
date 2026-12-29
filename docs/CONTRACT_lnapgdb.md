@@ -1,6 +1,6 @@
 # robo43 → lnapgdb processed-data contract
 
-Version 1.6.1 (draft for implementation), 2026-12-28; 1.1 adds lnapgdb's review: `RA_deg`/`DEC_deg`,
+Version 1.6.2 (draft for implementation), 2026-12-29; 1.1 adds lnapgdb's review: `RA_deg`/`DEC_deg`,
 uniform flux unit, manifest `source_schema`; 1.2 fixes the PSF columns (per-frame PSF at detected
 positions; per-night forced PSF stays in relphot for now); 1.3 adds `manifests/`, `ORCMB`/`ORREJ`, RAWFILE
 from the raw header's `FILENAME` card; 1.4 makes the calibration invertible from the product alone
@@ -10,7 +10,9 @@ columns `ZPSRC`, `ZPSRC_PSF`, `BP_RP_ZP`; `MAG_AUTO_CAL` is now the calibrated `
 `APCORMT` (§4.3, §5a; no column changes); 1.6 delivers the polarimetry product (§5b: table `POLPOS`,
 `FLUXUNIT`, input provenance, identity cards, instrumental-polarisation uncertainties, versioning),
 its manifest entry (§2.3) and the names of `FAILFLAG` bits 24-31 (§3); 1.6.1 states the in-place
-stage rule and that delivered files are final (§6.5, §6.6). Decided by the user: robo43 delivers files;
+stage rule and that delivered files are final (§6.5, §6.6); 1.6.2 adds `NBADCOL` and lists the
+DQ bits behind `IMAFLAGS_ISO`, including `BAD_COLUMN` from the instrument profile's static column
+list (§4.1, §5; no column changes). Decided by the user: robo43 delivers files;
 lnapgdb loads them and is the only writer of processed, calibration and photometry rows. robo43
 still reads `primary_table` to select frames. One batch = one delivered night (or run), closed by
 its manifest; robo43 calls lnapgdb's loader (working name `load-processed <manifest>`) once,
@@ -187,6 +189,7 @@ New ★:
 | `BIASUUID`, `DARKUUID`, `FLATUUID`, `MASKUUID` | str | PRODUUID of each master used (`NONE` when not applied) |
 | `BIASSHA`, `DARKSHA`, `FLATSHA`, `MASKSHA` | str | sha256 (hex) of each master file used |
 | `BIASFIL`, `DARKFIL`, `FLATFIL`, `MASKFIL` | str | basename (existing), plus `CALSUB` (existing) for the config subdirectory |
+| `NBADCOL` | int | number of the instrument profile's static defective-column segments flagged `BAD_COLUMN` (§5); absent when the profile lists none or the frame shape does not match it |
 
 Masters carry `PRODUUID` and the existing `IMCMBnnn` / `IMREJnnn` input lists.
 
@@ -267,7 +270,7 @@ electron unit, and `adu` for ADU; `FLUXUNIT` is authoritative. The polarimetry p
 | `FLUX_RADIUS`, `KRON_RADIUS`, `ISOAREA_IMAGE` | f4 | pix, —, pix² | ★ KRON/ISOAREA |
 | `SNR` | f4 | | |
 | `FLAGS` | i4 | | neighbour 1, deblended 2, saturated 4, truncated 8, aperture incomplete 16, bad photometry 32, nonlinear 64, PSF fit failed 128 ★ |
-| `IMAFLAGS_ISO`, `NIMAFLAGS_ISO` | i4 | | OR / count of DQ bits under the source |
+| `IMAFLAGS_ISO`, `NIMAFLAGS_ISO` | i4 | | OR / count of DQ bits under the source: hot 1, dead/cold 2, unstable 4, saturated 8, cosmic ray 16, no data 32, non-linear 64, bad column 128, no flat 256. Bad-column pixels are interpolated across before detection and left out of the segment, so a source on a defective column stays one source and carries 128 here (the flag also covers a source whose segment touches the column) |
 | `MAG_AUTO_CAL`, `MAG_APER_CAL_1`..`_5` (+ `MAGERR_*`) | f4 | mag (AB) | ★ calibrated with `ZP` (§5a); NaN when `ZPMETH = none` |
 | `MAG_PSF_CAL`, `MAGERR_PSF_CAL` | f4 | mag (AB) | ★ calibrated with `ZPPSF` (the PSF zero point) |
 | `ZPSRC`, `ZPSRC_PSF` | f4 | mag | total zero point applied to this source (AUTO and APER; PSF); NaN when not calibrated |
