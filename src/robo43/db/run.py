@@ -4,7 +4,7 @@ The stages are subprocesses of ``python -m robo43.cli.main``, so the database pa
 path run the same code.  Each night ``N`` goes to ``OUT = ROOT/N`` with masters in
 ``OUT/calib`` and one log per stage in ``OUT/logs``.  Nothing is written to the database:
 ``OUT/manifest.json`` (``docs/CONTRACT_lnapgdb.md``) is what lnapgdb loads, through
-``db.loader_command`` when that is set.  ``start_run``/``finish_run`` serve ``db ingest``.
+``db.loader_command`` when that is set.
 
 With ``delivery.archive_root`` set, ``ROOT`` is ``<delivery.staging_root>/<instrument>`` and a
 night whose stages reached photometry or polarimetry is delivered to the archive
@@ -13,6 +13,7 @@ night whose stages reached photometry or polarimetry is delivered to the archive
 
 from __future__ import annotations
 
+import csv
 import json
 import logging
 import os
@@ -20,26 +21,22 @@ import shlex
 import socket
 import subprocess
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
-
-from sqlalchemy import update
+from typing import TYPE_CHECKING
 
 import robo43
+from robo43.calib.seal import sealed_form
 from robo43.cli.reduce import proc_filename
-from robo43.db.ingest import STATUS_CSV, IngestSummary, read_status_csv, settings_provenance
-from robo43.db.models import build_metadata, reduced_tables
 from robo43.exceptions import ConfigError, DatabaseError, DeliveryRefused
 from robo43.instruments.profile import resolve_profile
 from robo43.products.delivery import SCIENCE_STAGES, deliver_night, delivery_enabled
 from robo43.products.manifest import MANIFEST_NAME, archive_manifest, build_manifest
+from robo43.products.versioning import SUPERSEDED_DIR, master_uuid
 
 if TYPE_CHECKING:
-    from sqlalchemy.engine import Engine
-
     from robo43.config import Settings
     from robo43.db.query import RawFrame
 
@@ -48,17 +45,17 @@ __all__ = [
     "RunResult",
     "call_loader",
     "execute_run",
-    "finish_run",
     "group_by_night",
     "parse_stages",
     "plan_commands",
-    "start_run",
+    "read_status_csv",
 ]
 
 logger = logging.getLogger(__name__)
 
 STAGES: tuple[str, ...] = ("reduce", "astrometry", "photometry", "polarimetry")
 UNKNOWN_NIGHT = "unknown"
+STATUS_CSV = "proc_status.csv"
 #: The status tables a stage makes stale: a reduction invalidates those of the later stages.
 _STALE_TABLES: dict[str, tuple[str, ...]] = {
     "reduce": (
@@ -175,68 +172,43 @@ def _run_stage(command: Sequence[str], log: Path) -> int:
     return done.returncode
 
 
-def start_run(
-    engine: Engine,
-    settings: Settings,
-    *,
-    instrument: str,
-    stages: Sequence[str],
-    selection: Mapping[str, Any],
-    n_selected: int,
-    outdir: str | Path,
-) -> int:
-    """Insert a ``processing_run`` row with status ``running``; return its id."""
-    md = build_metadata(settings.db.schema_reduced, settings.db.schema_raw)
-    run = reduced_tables(md)["processing_run"]
-    values = {
-        **settings_provenance(settings),
-        "instrument": instrument,
-        "stages": ",".join(stages),
-        "selection": dict(selection),
-        "n_selected": n_selected,
-        "outdir": str(outdir),
-        "host": socket.gethostname(),
-        "status": "running",
-        "started_at": datetime.now(UTC),
-    }
-    with engine.begin() as conn:
-        return conn.execute(run.insert().values(**values)).inserted_primary_key[0]
-
-
-def finish_run(
-    engine: Engine,
-    settings: Settings,
-    run_id: int,
-    *,
-    status: str,
-    n_selected: int,
-    summary: IngestSummary,
-    wall_s: float,
-    error: str | None = None,
-) -> None:
-    """Record the outcome and the counts on the run row."""
-    md = build_metadata(settings.db.schema_reduced, settings.db.schema_raw)
-    run = reduced_tables(md)["processing_run"]
-    with engine.begin() as conn:
-        conn.execute(
-            update(run)
-            .where(run.c.id == run_id)
-            .values(
-                status=status,
-                n_ok=summary.n_ok,
-                n_degraded=summary.n_degraded,
-                n_failed=max(0, n_selected - summary.n_ok - summary.n_degraded),
-                finished_at=datetime.now(UTC),
-                wall_s=wall_s,
-                error=error,
-            )
-        )
-
-
 def _set_aside(path: Path) -> None:
     """Keep an earlier run's file as ``<name>.prev`` so it is never read as this run's."""
     if path.exists():
         path.replace(path.with_name(f"{path.name}.prev"))
+
+
+def read_status_csv(outdir: Path) -> list[dict[str, str]]:
+    """The rows of ``outdir/proc_status.csv`` (empty when there is none)."""
+    path = outdir / STATUS_CSV
+    if not path.is_file():
+        return []
+    with path.open(newline="") as handle:
+        return list(csv.DictReader(handle))
+
+
+def _set_aside_masters(outdir: Path, uuids: Collection[str]) -> None:
+    """Move masters queued for reprocessing out of ``calib/``, so that ``reduce`` builds them.
+
+    ``reduce`` takes any master it finds there.  With a dark among them every dark of that
+    directory goes, since it builds the darks only as a set.
+    """
+    wanted = {uid.lower() for uid in uuids}
+    calib = outdir / "calib"
+    if not wanted or not calib.is_dir():
+        return
+    masters = {path: master_uuid(path) for path in sorted(calib.rglob("*.fits"))}
+    queued = {path for path, uid in masters.items() if uid.lower() in wanted}
+    dark_dirs = {path.parent for path in queued if "dark" in path.name}
+    queued |= {path for path in masters if path.parent in dark_dirs and "dark" in path.name}
+    for path in sorted(queued):
+        kept = outdir / SUPERSEDED_DIR / masters[path]
+        kept.mkdir(parents=True, exist_ok=True)
+        sealed = sealed_form(path)
+        if sealed != path:
+            sealed.replace(kept / sealed.name)
+        path.replace(kept / path.name)
+        logger.info("%s is queued for reprocessing: moved to %s", path, kept)
 
 
 def _reduced(outdir: Path, frames: Sequence[RawFrame]) -> list[RawFrame]:
@@ -255,6 +227,7 @@ def _process_night(
     stages: Sequence[str],
     common: Sequence[str],
     rms_max: float | None,
+    rebuild_masters: Collection[str] = (),
 ) -> list[str]:
     """Run the stages of one night; return the errors."""
     errors: list[str] = []
@@ -264,6 +237,8 @@ def _process_night(
     _set_aside(outdir / MANIFEST_NAME)
     for name in {name for stage in stages for name in _STALE_TABLES[stage]}:
         _set_aside(outdir / name)
+    if "reduce" in stages:
+        _set_aside_masters(outdir, rebuild_masters)
     todo = list(frames)
     for stage in stages:
         command = _stage_command(
@@ -332,7 +307,7 @@ def _check_delivered(
     elif delivered and not clobber:
         msg = (
             f"{len(delivered)} frame(s) are already delivered (first: {delivered[0][1]}); use "
-            "--clobber to replace them (the delivered files are deleted)"
+            "--clobber to replace them (the delivered files are deleted unless released)"
         )
         raise DatabaseError(msg)
 
@@ -350,13 +325,15 @@ def execute_run(
     command: str | None = None,
     allow_unfrozen: bool = False,
     force_replace: bool = False,
+    rebuild_masters: Collection[str] = (),
 ) -> RunResult:
     """Process ``frames`` night by night and write each night's ``manifest.json``.
 
     Without ``clobber`` a run that would reduce onto existing products is refused before
     anything is written: ``reduce`` could not replace them, and the frames would be reported
     as failed.  With delivery on, the same holds for a frame already in the archive (delivering
-    the new version deletes the old one), and a delivered frame can only be re-run from raw.
+    the new version replaces the old one), and a delivered frame can only be re-run from raw.
+    ``rebuild_masters`` are master uuids that must not be reused.
     """
     root = Path(outroot).resolve()
     groups = group_by_night(frames)
@@ -383,7 +360,12 @@ def execute_run(
         outdir = root / night
         started = _utc_now()
         night_errors = _process_night(
-            outdir, group, stages=stages, common=common, rms_max=rms_max
+            outdir,
+            group,
+            stages=stages,
+            common=common,
+            rms_max=rms_max,
+            rebuild_masters=rebuild_masters,
         )
         errors.extend(night_errors)
         run_info = {

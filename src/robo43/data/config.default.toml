@@ -250,7 +250,6 @@ statement_timeout_ms = 60000
 pool_pre_ping = true
 pool_size = 5
 schema_raw = "raw"
-schema_reduced = "reduced"
 calib_pool_from_db = false
 loader_command = ""
 
@@ -265,6 +264,9 @@ tag = true
 # Copy the masters of the night's last delivery back into staging before a re-run; false
 # builds them again.
 reuse_masters = true
+# PRODUUIDs of masters that are not copied back but built again (set by
+# `db run --reprocess-queue` for the masters lnapgdb asks for).
+rebuild_masters = []
 
 [service]
 settle_seconds = 10.0

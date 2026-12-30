@@ -9,6 +9,10 @@ night directory, science frames included, and keeps the valid bias and flat fram
   reading their headers;
 * files unknown to the database, and files whose ``OBSTYPE`` is NULL, are read with
   ``read_meta`` exactly as the disk scanner reads them, so the pools are identical;
+* files whose ``raw_path`` (literal or resolved) is in lnapgdb's ``raw_problem`` with status
+  ``suspect`` or ``corrupted`` are left out of the pools without reading their headers, with a
+  WARNING each; ``cleared`` rows are pooled; a missing ``raw_problem`` table excludes nothing
+  (warning); a failed lookup excludes nothing and is logged;
 * rows are matched on ``raw_path`` equal to ``str(path)`` or to ``str(path.resolve())``;
 * if the database query fails (``SQLAlchemyError`` or :class:`robo43.exceptions.DatabaseError`),
   one WARNING is logged and from then on every file is treated as unknown, i.e. the
@@ -31,7 +35,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
 from robo43.calib.pool import NightScanner
-from robo43.db.query import raw_tables
+from robo43.db.query import problem_paths, raw_tables
 from robo43.exceptions import DatabaseError
 from robo43.io.fits_io import iter_fits_files
 
@@ -67,9 +71,12 @@ class DbNightScanner(NightScanner):
         self.skipped_by_db: int = 0
         #: Files the database does not know (their headers are read).
         self.unknown_to_db: int = 0
+        #: Files left out of the pools because lnapgdb marks them suspect or corrupted.
+        self.excluded_as_problem: int = 0
         self._engine = engine
         self._owns_engine = owns_engine
         self._db_failed: bool = False
+        self._problems: set[str] | None = None
         self._skip = frozenset(s.strip().upper() for s in skip_obstypes)
 
     def calib_frames(self, night_path: Path) -> tuple[FrameMeta, ...]:
@@ -79,11 +86,19 @@ class DbNightScanner(NightScanner):
             return cached
         self.scanned.append(night_path)
         paths = list(iter_fits_files([night_path], recursive=False))
+        problems = self._problem_paths()
         labels = self._obstypes(paths)
         frames = []
-        skipped = unknown = read = 0
+        skipped = unknown = read = excluded = 0
         for path in paths:
             literal, resolved = str(path), str(path.resolve())
+            if literal in problems or resolved in problems:
+                excluded += 1
+                logger.warning(
+                    "calibration pool: %s skipped: raw file suspect or corrupted (raw_problem)",
+                    path,
+                )
+                continue
             if literal in labels:
                 label = labels[literal]
             elif resolved in labels:
@@ -100,13 +115,32 @@ class DbNightScanner(NightScanner):
                 frames.append(meta)
         self.skipped_by_db += skipped
         self.unknown_to_db += unknown
+        self.excluded_as_problem += excluded
         logger.debug(
-            "calib pool scan of %s: %d file(s), %d skipped by the database, %d read",
-            night_path.name, len(paths), skipped, read,
+            "calib pool scan of %s: %d file(s), %d skipped by the database, "
+            "%d excluded as suspect or corrupted, %d read",
+            night_path.name, len(paths), skipped, excluded, read,
         )
         result = tuple(sorted(frames, key=lambda m: m.path.name))
         self._cache[key] = result
         return result
+
+    def _problem_paths(self) -> set[str]:
+        """``raw_path`` of the raw files lnapgdb marks suspect or corrupted; loaded once."""
+        if self._db_failed:
+            return set()
+        if self._problems is None:
+            try:
+                self._problems = problem_paths(self._engine, self._settings)
+            except (SQLAlchemyError, DatabaseError) as exc:
+                self._db_failed = True
+                logger.warning(
+                    "calibration pool: cannot read raw_problem (%s); "
+                    "suspect or corrupted calibration frames are NOT excluded",
+                    exc,
+                )
+                self._problems = set()
+        return self._problems
 
     def _obstypes(self, paths: Sequence[Path]) -> dict[str, str | None]:
         """``raw_path`` -> ``OBSTYPE`` for the paths the database knows (literal or resolved)."""
@@ -142,7 +176,8 @@ class DbNightScanner(NightScanner):
     def summary(self) -> str:
         text = (
             f"{super().summary()}; {self.skipped_by_db} science header(s) skipped by the "
-            f"database, {self.unknown_to_db} file(s) unknown to it"
+            f"database, {self.unknown_to_db} file(s) unknown to it, "
+            f"{self.excluded_as_problem} raw file(s) skipped as suspect or corrupted"
         )
         if self._db_failed:
             text += "; database lookup FAILED, read from disk"

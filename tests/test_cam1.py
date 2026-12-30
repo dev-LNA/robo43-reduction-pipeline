@@ -15,8 +15,6 @@ from robo43.calib.flat import build_master_flats
 from robo43.calib.gain import header_gain_measurements
 from robo43.cli.main import main
 from robo43.config import load_settings
-from robo43.db.ingest import _instmode, master_files
-from robo43.db.query import RawFrame
 from robo43.instruments.profile import resolve_profile
 from robo43.io.fits_io import read_image, read_image_peak
 from robo43.io.headers import read_meta
@@ -167,7 +165,7 @@ def test_reduce_keeps_amplifier_configurations_apart(tmp_path):
         assert np.median(fits.getdata(calibdir / name / "master_bias.fits")) == pytest.approx(
             offset, abs=3
         )
-    assert {t for _p, t in master_files(calibdir)} >= {"bias", "flat"}
+    assert list(calibdir.rglob("master_bias.fits")) and list(calibdir.rglob("master_flat_*.fits"))
 
     with (outdir / "proc_status.csv").open(newline="") as handle:
         rows = list(csv.DictReader(handle))
@@ -212,20 +210,3 @@ def test_flat_cut_rejects_saturated_and_bias_level(tmp_path, profile, settings, 
     cards = {name: value for name, value, _comment in master.header_cards}
     assert (cards["FLATNACC"], cards["FLATNREJ"]) == (3, 1)
     assert cards["IMREJ001"] == "bad.fits"
-
-
-@pytest.mark.parametrize(
-    ("raw", "expected"),
-    [
-        ("POLAR", "POLARIMETRY"),
-        ("PHOTOPOLARIMETRY", "POLARIMETRY"),
-        ("photopolarimetry ", "POLARIMETRY"),
-        ("Polarimetry", "POLARIMETRY"),
-        ("PHOT", "PHOTOMETRY"),
-        (None, "PHOTOMETRY"),
-        ("SPECTROSCOPY", "SPECTROSCOPY"),
-    ],
-)
-def test_instmode_aliases(raw, expected, caplog):
-    assert _instmode(RawFrame(id=1, raw_path="/x/a.fits", instmode=raw)) == expected
-    assert "unknown INSTMODE" not in caplog.text

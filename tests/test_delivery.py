@@ -43,6 +43,15 @@ NIGHT = "20251107"
 
 
 @pytest.fixture(autouse=True)
+def pins(monkeypatch):
+    """The database a delivery asks for released files: a stand-in with none in ``dev``."""
+    engine = stub.make_engine()
+    monkeypatch.setattr(engine, "dispose", lambda: None)
+    monkeypatch.setattr("robo43.db.session.make_engine", lambda _settings: engine)
+    return engine
+
+
+@pytest.fixture(autouse=True)
 def _isolated(monkeypatch):
     for name in ("ROBO43_CONFIG", "ROBO43_DELIVERY_ARCHIVE_ROOT"):
         monkeypatch.delenv(name, raising=False)
@@ -79,6 +88,7 @@ def frozen(monkeypatch):
 
 def _settings(tmp_path: Path, **extra):
     cli = {
+        "db.schema_raw": "dev",
         "delivery.staging_root": str(tmp_path / "staging"),
         "delivery.archive_root": str(tmp_path / "archive"),
         **extra,
@@ -694,6 +704,231 @@ def test_sequence_product_points_at_the_delivered_inputs(tmp_path):
     assert fits.getheader(archive / "polarimetry" / "obj_r_a_pol.fits")["PRODUUID"] == "pol-1"
 
 
+# --------------------------------------------------------------------------- released files
+
+
+def _second_version(tmp_path, settings, uid: str = "new", **stage) -> Path:
+    """A staged re-run of frame ``a`` under new uuids."""
+    night = _stage(tmp_path, settings, "a", **stage)
+    with fits.open(night / "a_proc.fits", mode="update") as hdul:
+        hdul[0].header["PRODUUID"] = f"prod-{uid}"
+    if stage.get("catalog", True):
+        _catalog(night / "a_proc.fits", f"prod-{uid}", f"cat-{uid}")
+    build_manifest(night, run_info={"stages": ["reduce", "photometry"], "source_schema": "dev"})
+    return night
+
+
+def _first_version(tmp_path, settings) -> dict:
+    night = _stage(tmp_path, settings, "a")
+    return _json(deliver_night(night, settings, allow_unfrozen=True))["frames"][0]
+
+
+def _replaced(manifest: dict) -> dict[str, dict]:
+    return {s["kind"]: s for s in manifest["superseded"] if s["kind"] != "master"}
+
+
+@pytest.mark.parametrize(
+    ("pinned", "moved"),
+    [
+        (("product", None), {"product"}),
+        ((None, "catalog"), {"catalog"}),
+        (("product", "catalog"), {"product", "catalog"}),
+        (("catalog", None), {"catalog"}),  # any listed uuid means keep, whichever column
+    ],
+)
+def test_released_versions_are_moved_and_the_others_deleted(tmp_path, pins, pinned, moved):
+    settings = _settings(tmp_path)
+    first = _first_version(tmp_path, settings)
+    uids = {kind: first[kind]["uuid"] for kind in ("product", "catalog")}
+    stub.pin(pins, *(None if kind is None else uids[kind] for kind in pinned))
+    night = _second_version(tmp_path, settings)
+    manifest = _json(deliver_night(night, settings, allow_unfrozen=True))
+
+    assert "warnings" not in manifest
+    entries = _replaced(manifest)
+    archive = _archive(settings)
+    for kind, entry in entries.items():
+        was = first[kind]
+        assert entry["path"] == was["path"] and entry["sha256"] == was["sha256"]
+        kept = archive / "superseded" / was["uuid"] / Path(was["path"]).name
+        if kind in moved:
+            assert (entry["file_state"], entry["moved_to"]) == ("superseded", str(kept))
+            assert sha256_file(kept) == was["sha256"]
+        else:
+            assert entry["file_state"] == "deleted" and "moved_to" not in entry
+            assert not kept.parent.exists()
+    # The successors have the old names.
+    assert sha256_file(first["product"]["path"]) == manifest["frames"][0]["product"]["sha256"]
+
+
+def test_a_released_catalogue_without_successor_is_moved(tmp_path, pins):
+    settings = _settings(tmp_path)
+    first = _first_version(tmp_path, settings)
+    old = first["catalog"]
+    stub.pin(pins, cat_uuid=old["uuid"])
+    night = _second_version(tmp_path, settings, catalog=False)
+    manifest = _json(deliver_night(night, settings, allow_unfrozen=True, force_replace=True))
+    entry = _replaced(manifest)["catalog"]
+    assert (entry["superseded_by"], entry["file_state"]) == (None, "superseded")
+    assert sha256_file(entry["moved_to"]) == old["sha256"]
+    assert not Path(old["path"]).exists()
+
+
+@pytest.mark.parametrize("problem", ["no url", "no view", "wrong schema", "broken"])
+def test_nothing_is_deleted_when_the_releases_cannot_be_read(
+    tmp_path, pins, monkeypatch, caplog, problem
+):
+    settings = _settings(tmp_path)
+    first = _first_version(tmp_path, settings)
+    night = _second_version(tmp_path, settings)
+    if problem == "no url":
+        monkeypatch.undo()  # the real make_engine, with no database configured
+        monkeypatch.delenv("ROBO43_DB_URL", raising=False)
+    elif problem == "no view":
+        stub.execute(pins, "DROP TABLE dev.processed_pinned")
+    elif problem == "wrong schema":
+        staged = _json(night / "manifest.json")
+        staged["source_schema"] = "nowhere"
+        (night / "manifest.json").write_text(json.dumps(staged))
+    else:
+        def broken(_settings):
+            raise RuntimeError("connection refused")
+
+        monkeypatch.setattr("robo43.db.session.make_engine", broken)
+    manifest = _json(deliver_night(night, settings, allow_unfrozen=True))
+
+    (warning,) = manifest["warnings"]
+    assert "processed_pinned could not be read" in warning and "nothing is deleted" in warning
+    assert "processed_pinned could not be read" in caplog.text
+    for kind, entry in _replaced(manifest).items():
+        assert entry["file_state"] == "superseded"
+        assert sha256_file(entry["moved_to"]) == first[kind]["sha256"]
+
+
+def test_a_first_delivery_needs_no_database(tmp_path, monkeypatch):
+    def none(_settings):
+        raise AssertionError("asked for releases with nothing to replace")
+
+    monkeypatch.setattr("robo43.db.session.make_engine", none)
+    settings = _settings(tmp_path)
+    night = _stage(tmp_path, settings, "a")
+    assert "warnings" not in _json(deliver_night(night, settings, allow_unfrozen=True))
+
+
+def test_a_released_version_survives_an_interrupted_delivery(tmp_path, pins, monkeypatch):
+    settings = _settings(tmp_path)
+    first = _first_version(tmp_path, settings)
+    stub.pin(pins, first["product"]["uuid"], first["catalog"]["uuid"])
+    night = _second_version(tmp_path, settings)
+    write = delivery.write_manifest
+
+    def crash(*_args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(delivery, "write_manifest", crash)
+    with pytest.raises(OSError, match="disk full"):
+        deliver_night(night, settings, allow_unfrozen=True)
+    monkeypatch.setattr(delivery, "write_manifest", write)
+    manifest = _json(deliver_night(night, settings, allow_unfrozen=True))
+    for kind, entry in _replaced(manifest).items():
+        assert entry["file_state"] == "superseded"
+        assert sha256_file(entry["moved_to"]) == first[kind]["sha256"]
+
+
+def test_a_copy_that_does_not_verify_replaces_nothing(tmp_path, pins):
+    settings = _settings(tmp_path)
+    first = _first_version(tmp_path, settings)
+    stub.pin(pins, first["product"]["uuid"])
+    night = _second_version(tmp_path, settings)
+    kept = _archive(settings) / "superseded" / first["product"]["uuid"] / "a_proc.fits.fz"
+    kept.parent.mkdir(parents=True)
+    kept.write_text("something else")
+    with pytest.raises(DeliveryError, match="nothing in the archive was replaced"):
+        deliver_night(night, settings, allow_unfrozen=True)
+    assert sha256_file(first["product"]["path"]) == first["product"]["sha256"]
+    assert sha256_file(first["catalog"]["path"]) == first["catalog"]["sha256"]
+    assert kept.read_text() == "something else"
+
+
+def test_copy_is_used_where_hard_links_are_not_supported(tmp_path, pins, monkeypatch):
+    settings = _settings(tmp_path)
+    first = _first_version(tmp_path, settings)
+    stub.pin(pins, first["product"]["uuid"])
+
+    def no_link(*_args):
+        raise OSError("not supported")
+
+    monkeypatch.setattr(delivery.os, "link", no_link)
+    night = _second_version(tmp_path, settings)
+    entry = _replaced(_json(deliver_night(night, settings, allow_unfrozen=True)))["product"]
+    assert sha256_file(entry["moved_to"]) == first["product"]["sha256"]
+    assert not list(_archive(settings).rglob("*.partial"))
+
+
+def test_a_damaged_delivered_file_can_be_replaced(tmp_path):
+    settings = _settings(tmp_path)
+    first = _first_version(tmp_path, settings)
+    Path(first["product"]["path"]).write_bytes(b"damaged")
+    Path(first["catalog"]["path"]).write_bytes(b"damaged")
+    night = _second_version(tmp_path, settings)
+    manifest = _json(deliver_night(night, settings, allow_unfrozen=True))
+    product = manifest["frames"][0]["product"]
+    assert product["supersedes"] == first["product"]["uuid"]
+    verify_checksums(Path(product["path"]))
+    assert _replaced(manifest)["product"]["file_state"] == "deleted"
+
+
+@pytest.mark.parametrize("released", [True, False])
+def test_a_released_sequence_product_is_moved(tmp_path, pins, released):
+    settings = _settings(tmp_path)
+
+    def stage(uid: str) -> Path:
+        night = _stage(tmp_path, settings, "a")
+        (night / "polarimetry").mkdir(exist_ok=True)
+        write_sequence_product(
+            night / "polarimetry" / "obj_r_a_pol.fits",
+            meta={
+                "PRODUUID": uid, "PROCSTAT": "ok", "STATUS": "OK", "INSTPROF": "t80s",
+                "PIPECFG": settings.config_hash(), "PIPEGIT": "abc1234",
+                "POLCFG": settings.polarimetry_config_hash(),
+            },
+            sources=None,
+            apertures=None,
+            frames=[{
+                "position": 0, "psi": 0.0, "used": True, "raw_name": "a",
+                "product_path": str(night / "a_proc.fits"), "product_uuid": "u0",
+            }],
+            overwrite=True,
+        )
+        build_manifest(night, run_info={"stages": ["polarimetry"], "source_schema": "dev"})
+        return night
+
+    first = _json(deliver_night(stage("pol-1"), settings, allow_unfrozen=True))["sequences"][0]
+    if released:
+        stub.pin(pins, "pol-1")  # a sequence is listed as produuid, without a catalogue
+    manifest = _json(deliver_night(stage("pol-2"), settings, allow_unfrozen=True))
+    (entry,) = [s for s in manifest["superseded"] if s["kind"] == "sequence"]
+    assert entry["path"] == first["path"] and entry["sha256"] == first["sha256"]
+    kept = _archive(settings) / "superseded" / "pol-1" / "obj_r_a_pol.fits"
+    if released:
+        assert (entry["file_state"], entry["moved_to"]) == ("superseded", str(kept))
+        assert sha256_file(kept) == first["sha256"]
+    else:
+        assert entry["file_state"] == "deleted" and not kept.exists()
+
+
+def test_masters_queued_for_reprocessing_are_not_restored(tmp_path):
+    settings = _settings(tmp_path)
+    night = _stage(tmp_path, settings, "a")
+    manifest = _json(deliver_night(night, settings, allow_unfrozen=True))
+    bias = next(m for m in manifest["masters"] if m["cal_type"] == "bias")
+    again = _settings(tmp_path, **{"delivery.rebuild_masters": bias["uuid"]})
+    assert again.config_hash() == DEFAULT_PIPECFG
+    names = {p.name for p in restore_masters(again, night / "calib")}
+    assert "master_bias.fits" not in names and "master_flat_R_sky.fits" in names
+    assert not (night / "calib" / "master_bias.fits").exists()
+
+
 def test_reduce_works_in_staging_and_stamps_the_profile_sha(tmp_path):
     raw = tmp_path / "raw" / NIGHT / "a.fits"
     raw.parent.mkdir(parents=True)
@@ -860,6 +1095,27 @@ def test_db_run_delivers_after_photometry(tmp_path, lnadb, capsys):
     assert _db_run(tmp_path, "--allow-unfrozen", "--clobber") == 0
     manifest = _json(archive / "manifest.json")
     assert manifest["frames"][0]["product"]["supersedes"] == "a_proc-1"
+
+
+def test_db_run_reprocesses_a_queued_delivered_frame_once(tmp_path, lnadb, capsys):
+    import robo43.cli.db as cli_db
+
+    raw = tmp_path / "raw" / NIGHT / "a.fits.fz"
+    raw.parent.mkdir(parents=True)
+    raw.write_bytes(b"raw")
+    assert _db_run(tmp_path, "--allow-unfrozen") == 0
+    archive = tmp_path / "archive" / "t80s" / NIGHT
+    first = _json(archive / "manifest.json")["frames"][0]["product"]
+    stub.add_request(cli_db.make_engine(None), "frame", rawpath=str(raw), uuid=first["uuid"])
+    assert _db_run(tmp_path, "--allow-unfrozen", "--reprocess-queue") == 0
+    product = _json(archive / "manifest.json")["frames"][0]["product"]
+    assert product["supersedes"] == first["uuid"] != product["uuid"]
+    n_calls = len(lnadb.calls)
+    capsys.readouterr()
+    # Still pending until lnapgdb loads the manifest, but not processed a second time.
+    assert _db_run(tmp_path, "--allow-unfrozen", "--reprocess-queue") == 0
+    assert "1 pending request(s), 0 taken" in capsys.readouterr().out
+    assert len(lnadb.calls) == n_calls
 
 
 def test_db_run_refuses_unfrozen_code_before_processing(tmp_path, lnadb, capsys, monkeypatch):

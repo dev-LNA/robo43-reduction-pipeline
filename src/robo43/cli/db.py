@@ -1,8 +1,8 @@
 """``robo43 db`` -- the database-driven front end.
 
-``db init`` creates the processed-data tables, ``db list`` shows which raw frames a selection
-picks, ``db run`` processes them with the normal stages and writes each night's manifest for
-lnapgdb to load, ``db ingest`` records existing products in robo43's own tables.  SQLAlchemy
+``db list`` shows which raw frames a selection picks, ``db run`` processes them with the normal
+stages and writes each night's manifest for lnapgdb to load.  With ``--reprocess-queue`` the
+selection is what lnapgdb asks to be processed again.  The database is only read.  SQLAlchemy
 is imported only when an action runs, so this module is safe to import without the ``[db]``
 extra.
 """
@@ -12,9 +12,9 @@ from __future__ import annotations
 import argparse
 import csv
 import dataclasses
+import logging
 import shlex
 import sys
-import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -29,8 +29,11 @@ from robo43.products.delivery import SCIENCE_STAGES, code_problems, delivery_ena
 if TYPE_CHECKING:
     from robo43.config import Settings
     from robo43.db.query import RawFrame
+    from robo43.db.reprocess import ReprocSelection
 
 __all__ = ["SUBCOMMAND"]
+
+logger = logging.getLogger(__name__)
 
 _LIST_COLUMNS = ("id", "night", "object", "filter", "exptime", "date_obs", "raw_path")
 
@@ -45,9 +48,8 @@ def _add_action(
     for action in parser._actions:
         if action.dest != "help":
             action.default = argparse.SUPPRESS
-    parser.add_argument("--schema", default=None, help="schema of both raw and new tables")
-    parser.add_argument("--raw-schema", default=None, help="schema of the raw tables")
-    parser.add_argument("--reduced-schema", default=None, help="schema of the new tables")
+    parser.add_argument("--schema", default=None, help="lnapgdb schema (raw tables and loader's)")
+    parser.add_argument("--raw-schema", default=None, help="the same, wins over --schema")
     parser.set_defaults(_db_handler=handler)
     return parser
 
@@ -57,7 +59,11 @@ def _add_selection(parser: argparse.ArgumentParser) -> None:
     group.add_argument("--instrume", required=True, help="raw INSTRUME, e.g. SPLUSINST")
     group.add_argument("--night", default=None, help="YYYYMMDD or YYYY-MM-DD")
     group.add_argument("--night-range", nargs=2, default=None, metavar=("FIRST", "LAST"))
-    group.add_argument("--obstype", default="OBJECT", help="raw OBSTYPE (default: OBJECT)")
+    group.add_argument(
+        "--obstype",
+        default=None,
+        help="raw OBSTYPE (default: OBJECT; with --reprocess-queue any)",
+    )
     group.add_argument("--object", dest="object_", default=None)
     group.add_argument("--filter", dest="filter_", default=None)
     group.add_argument("--raw-id", type=int, action="append", default=None, help="repeatable")
@@ -68,6 +74,12 @@ def _add_selection(parser: argparse.ArgumentParser) -> None:
         help="only frames not yet reduced with the current configuration: neither in "
         "processed_table nor (db run) in an unloaded manifest under --outroot",
     )
+    group.add_argument(
+        "--reprocess-queue",
+        action="store_true",
+        help="the frames lnapgdb's pending processed_reproc requests need; the other criteria "
+        "narrow them and --limit counts requests (db run: from raw, implies --clobber)",
+    )
     group.add_argument("--limit", type=int, default=None)
     group.add_argument(
         "--raw-table", default=None, help="instrument table (default: INSTRUME in lower case)"
@@ -75,11 +87,7 @@ def _add_selection(parser: argparse.ArgumentParser) -> None:
 
 
 def _add_arguments(parser: argparse.ArgumentParser) -> None:
-    actions = parser.add_subparsers(
-        dest="action", required=True, metavar="{init,list,run,ingest}"
-    )
-
-    _add_action(actions, "init", "Create the processed-data tables.", _init)
+    actions = parser.add_subparsers(dest="action", required=True, metavar="{list,run}")
 
     listing = _add_action(actions, "list", "Show the raw frames a selection picks.", _list)
     _add_selection(listing)
@@ -106,21 +114,12 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
     run.add_argument("--stages", default="reduce,astrometry,photometry")
     run.add_argument("--rms-max", type=float, default=None, help="passed to astrometry")
 
-    ingest = _add_action(actions, "ingest", "Record existing products (idempotent).", _ingest)
-    ingest.add_argument("outdir", help="a night's output directory, or an --outroot")
-    ingest.add_argument("--run-id", type=int, default=None, help="attach to this run")
-    ingest.add_argument("--raw-table", default=None, help="instrument table")
-
 
 def _with_schemas(settings: Settings, args: argparse.Namespace) -> Settings:
-    changes: dict[str, str] = {}
-    for key, flag in (("schema_raw", args.raw_schema), ("schema_reduced", args.reduced_schema)):
-        value = flag or args.schema
-        if value:
-            changes[key] = value
-    if not changes:
+    schema = args.raw_schema or args.schema
+    if not schema:
         return settings
-    return settings.replace(db=dataclasses.replace(settings.db, **changes))
+    return settings.replace(db=dataclasses.replace(settings.db, schema_raw=schema))
 
 
 def _selection(args: argparse.Namespace, settings: Settings) -> dict[str, Any]:
@@ -129,7 +128,7 @@ def _selection(args: argparse.Namespace, settings: Settings) -> dict[str, Any]:
         "instrume": args.instrume,
         "night": args.night,
         "night_range": list(args.night_range) if args.night_range else None,
-        "obstype": args.obstype,
+        "obstype": args.obstype or "OBJECT",
         "object": args.object_,
         "filter": args.filter_,
         "raw_ids": args.raw_id,
@@ -139,6 +138,32 @@ def _selection(args: argparse.Namespace, settings: Settings) -> dict[str, Any]:
         "raw_table": args.raw_table,
         "outroot": getattr(args, "outroot", None),
     }
+
+
+def _select(
+    engine: Any,
+    args: argparse.Namespace,
+    settings: Settings,
+    selection: dict[str, Any],
+    root: str | Path | None,
+) -> tuple[list[RawFrame], ReprocSelection | None]:
+    """The frames of the selection, from the reprocessing queue when asked for."""
+    if not args.reprocess_queue:
+        from robo43.db.query import select_raw
+
+        return select_raw(engine, settings, **selection), None
+    if args.unprocessed:
+        msg = "--reprocess-queue asks for processed frames again: drop --unprocessed"
+        raise ConfigError(msg)
+    from robo43.db.reprocess import select_reprocess
+
+    keys = ("instrume", "night", "night_range", "object", "filter", "raw_ids", "exptime_min",
+            "limit", "raw_table")
+    queue = select_reprocess(
+        engine, settings, root=root, obstype=args.obstype, **{k: selection[k] for k in keys}
+    )
+    print(f"reprocess queue: {queue.n_pending} pending request(s), {queue.n_taken} taken")
+    return queue.frames, queue
 
 
 def _print_frames(frames: Sequence[RawFrame]) -> None:
@@ -165,7 +190,12 @@ def _profile_name(instrument: str | None, frames: Sequence[RawFrame]) -> str:
     return profile.name
 
 
-def _stage_flags(args: argparse.Namespace, instrument: str, settings: Settings) -> list[str]:
+def _stage_flags(
+    args: argparse.Namespace,
+    instrument: str,
+    settings: Settings,
+    rebuild_masters: Sequence[str] = (),
+) -> list[str]:
     """The common flags handed on to every stage."""
     flags: list[str] = []
     for name in ("config", "overrides", "loglevel", "diagnostics", "np"):
@@ -175,8 +205,9 @@ def _stage_flags(args: argparse.Namespace, instrument: str, settings: Settings) 
     # The stages read the same raw tables as this run, and pool calibrations from them;
     # the user's own --set items come after and win.
     flags += ["--set", f"db.schema_raw={settings.db.schema_raw}",
-              "--set", f"db.schema_reduced={settings.db.schema_reduced}",
               "--set", "db.calib_pool_from_db=true"]
+    if rebuild_masters:
+        flags += ["--set", f"delivery.rebuild_masters={','.join(rebuild_masters)}"]
     for item in args.set or []:
         flags += ["--set", item]
     for name in ("verbose", "strict", "permissive", "assume_profile_defaults", "clobber"):
@@ -203,28 +234,12 @@ def _check_outroot(args: argparse.Namespace, settings: Settings) -> None:
         raise ConfigError(msg)
 
 
-def _init(args: argparse.Namespace, settings: Settings) -> int:
-    from robo43.db.models import create_tables
-
-    if args.dry_run:
-        for statement in create_tables(None, settings, dry_run=True):
-            print(f"{statement};\n")
-        return 0
-    engine = make_engine(settings)
-    try:
-        names = create_tables(engine, settings)
-    finally:
-        engine.dispose()
-    print("tables present: " + ", ".join(names))
-    return 0
-
-
 def _list(args: argparse.Namespace, settings: Settings) -> int:
-    from robo43.db.query import select_raw
-
     engine = make_engine(settings)
     try:
-        frames = select_raw(engine, settings, **_selection(args, settings))
+        frames, _ = _select(
+            engine, args, settings, _selection(args, settings), settings.delivery.archive_root
+        )
     finally:
         engine.dispose()
     if args.csv:
@@ -239,23 +254,32 @@ def _list(args: argparse.Namespace, settings: Settings) -> int:
 
 
 def _process(args: argparse.Namespace, settings: Settings) -> int:
-    from robo43.db.query import select_raw
     from robo43.db.run import execute_run, parse_stages, plan_commands
 
     stages = parse_stages(args.stages)
     delivering = delivery_enabled(settings)
     _check_outroot(args, settings)
+    if args.reprocess_queue:
+        if "reduce" not in stages:
+            msg = "--reprocess-queue starts from the raw frames: include reduce in --stages"
+            raise ConfigError(msg)
+        args.clobber = True  # a queued frame has been processed before
     selection = _selection(args, settings)
     if delivering:
         selection["outroot"] = settings.delivery.archive_root
     engine = make_engine(settings)
     try:
-        frames = select_raw(engine, settings, **selection)
+        root = settings.delivery.archive_root if delivering else args.outroot
+        frames, queue = _select(engine, args, settings, selection, root)
         _print_frames(frames)
         if not frames:
             return 0
         instrument = _profile_name(args.instrument, frames)
-        common = _stage_flags(args, instrument, settings)
+        rebuild = () if queue is None else queue.rebuild_masters
+        if queue is not None and queue.sequences and "polarimetry" not in stages:
+            logger.info("the queue asks for a polarimetry sequence: adding the polarimetry stage")
+            stages = (*stages, "polarimetry")
+        common = _stage_flags(args, instrument, settings, rebuild)
         outroot = args.outroot
         if delivering:
             outroot = settings.delivery.staging_root / resolve_profile(name=instrument).name
@@ -279,10 +303,11 @@ def _process(args: argparse.Namespace, settings: Settings) -> int:
             instrument=instrument,
             common=common,
             rms_max=args.rms_max,
-            clobber=settings.runtime.clobber,
+            clobber=settings.runtime.clobber or args.reprocess_queue,
             command=shlex.join(["robo43", *sys.argv[1:]]),
             allow_unfrozen=args.allow_unfrozen,
             force_replace=args.force_replace,
+            rebuild_masters=rebuild,
         )
     finally:
         engine.dispose()
@@ -295,97 +320,6 @@ def _process(args: argparse.Namespace, settings: Settings) -> int:
     if result.error:
         print(f"error: {result.error}")
     return 0 if result.status == "done" else 1
-
-
-def _ingest_dirs(outdir: Path) -> list[Path]:
-    """``outdir`` itself, or its night sub-directories when it is an ``--outroot``."""
-    if (outdir / "proc_status.csv").is_file() or (outdir / "calib").is_dir():
-        return [outdir]
-    return sorted(p.parent for p in outdir.glob("*/proc_status.csv"))
-
-
-def _ingest(args: argparse.Namespace, settings: Settings) -> int:
-    from robo43.db.ingest import (
-        IngestSummary,
-        ingest_outdir,
-        master_files,
-        read_status_csv,
-        run_provenance,
-    )
-    from robo43.db.query import frames_by_path
-    from robo43.db.run import finish_run, start_run
-
-    outdir = Path(args.outdir).resolve()
-    directories = _ingest_dirs(outdir)
-    if not directories:
-        msg = f"nothing to ingest under {outdir}: no proc_status.csv and no calib/"
-        raise DatabaseError(msg)
-    paths = [row["path"] for d in directories for row in read_status_csv(d)]
-
-    if args.dry_run:
-        for directory in directories:
-            print(
-                f"{directory}: {len(read_status_csv(directory))} frame row(s), "
-                f"{len(master_files(directory / 'calib'))} master(s)"
-            )
-        return 0
-
-    engine = make_engine(settings)
-    try:
-        known = list(frames_by_path(engine, settings, paths, raw_table=args.raw_table).values())
-        if not known:
-            msg = f"no frame listed under {outdir} is in the raw tables"
-            raise DatabaseError(msg)
-        run_id = args.run_id
-        provenance = None
-        if run_id is None:
-            run_id = start_run(
-                engine,
-                settings,
-                instrument=_profile_name(args.instrument, known),
-                stages=("ingest",),
-                selection={"ingest": str(outdir)},
-                n_selected=len(paths),
-                outdir=outdir,
-            )
-        else:
-            provenance = run_provenance(engine, settings, run_id)
-
-        start = time.monotonic()
-        total = IngestSummary()
-        status, error = "failed", "interrupted"
-        try:
-            for directory in directories:
-                total.add(
-                    ingest_outdir(
-                        engine,
-                        settings,
-                        directory,
-                        run_id=run_id,
-                        provenance=provenance,
-                        raw_table=args.raw_table,
-                    )
-                )
-            status, error = "done", None
-        finally:
-            if args.run_id is None:
-                finish_run(
-                    engine,
-                    settings,
-                    run_id,
-                    status=status,
-                    n_selected=len(paths),
-                    summary=total,
-                    wall_s=time.monotonic() - start,
-                    error=error,
-                )
-    finally:
-        engine.dispose()
-    print(
-        f"run {run_id}: ingested {total.n_masters} master(s) and "
-        f"{total.n_ok + total.n_degraded + total.n_failed} frame(s), skipped {total.n_skipped}"
-    )
-    return 0
 
 
 def _run(args: argparse.Namespace) -> int:
@@ -403,7 +337,7 @@ def _run(args: argparse.Namespace) -> int:
 
 SUBCOMMAND = Subcommand(
     name="db",
-    help="Process frames selected from the database and record the results.",
+    help="Process frames selected from the database and write their manifests.",
     add_arguments=_add_arguments,
     run=_run,
 )

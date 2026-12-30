@@ -125,18 +125,6 @@ def test_run_processes_each_night_and_writes_its_manifest(db, tmp_path, monkeypa
     assert _run(tmp_path, "--unprocessed") == 0
     assert "0 frame(s) selected" in capsys.readouterr().out
 
-    # db ingest is still there for robo43's own tables, and is idempotent.
-    assert _db("ingest", str(tmp_path / "out")) == 0
-    counts = stub.counts(db)
-    assert (counts["calib_master"], counts["processed_table"]) == (6, 3)
-    assert (counts["processed_photometry"], counts["processing_run"]) == (3, 1)
-    (run,) = stub.rows(db, "processing_run")
-    assert _db("ingest", str(tmp_path / "out"), "--run-id", str(run["id"])) == 0
-    assert stub.counts(db) == counts
-
-    # --unprocessed selects nothing.
-    assert _run(tmp_path, "--unprocessed") == 0
-    assert stub.counts(db) == counts
 
 
 @pytest.mark.usefixtures("db")

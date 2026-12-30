@@ -5,7 +5,9 @@ instrument child table (``INSTRUME.lower()``) holds ``FILTER`` and ``INSTMODE``.
 night column: the night is the ``/YYYYMMDD/`` folder of ``raw_path``.
 
 Which frames count as processed is read, never written, from ``processed_table`` of the raw
-schema (lnapgdb fills it) and from the manifests lnapgdb has not loaded yet.
+schema (lnapgdb fills it) and from the manifests lnapgdb has not loaded yet.  lnapgdb's
+``raw_problem`` names the raw files that are not processed, ``processed_pinned`` the released
+files a delivery must not delete.  robo43 writes no table.
 """
 
 from __future__ import annotations
@@ -18,7 +20,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from sqlalchemy import (
     Boolean,
@@ -35,7 +37,6 @@ from sqlalchemy import (
     true,
 )
 
-from robo43.db.models import RAW_PARENT
 from robo43.exceptions import DatabaseError
 from robo43.products.manifest import MANIFEST_ARCHIVE, MANIFEST_NAME
 
@@ -47,18 +48,26 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "RAW_PARENT",
     "RawFrame",
     "delivered_frames",
-    "frames_by_path",
     "instrument_table_name",
     "night_of",
+    "nights_of",
+    "optional_table",
     "parse_night",
+    "pinned_uuids",
+    "problem_paths",
     "raw_tables",
     "select_raw",
 ]
 
+#: The lnadb joined-inheritance parent of every raw frame.
+RAW_PARENT = "primary_table"
 #: ``processed_table.proc_status`` values that count as "already processed".
 DONE_STATUSES: tuple[str, ...] = ("reduced", "reduced_degraded")
+#: ``raw_problem.status`` values of a raw file that is not processed (``cleared`` ones are).
+PROBLEM_STATUSES: tuple[str, ...] = ("suspect", "corrupted")
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,6 +141,19 @@ def _nights_between(first: str, last: str) -> list[str]:
     return [date.fromordinal(start.toordinal() + i).strftime("%Y%m%d") for i in range(days + 1)]
 
 
+def nights_of(night: str | None, night_range: Sequence[str] | None) -> set[str] | None:
+    """The nights ``--night`` / ``--night-range`` allow; None: any night."""
+    if night is None and night_range is None:
+        return None
+    nights: set[str] = set()
+    if night is not None:
+        nights = {parse_night(night)}
+    if night_range is not None:
+        in_range = set(_nights_between(*night_range))
+        nights = nights & in_range if night is not None else in_range
+    return nights
+
+
 def instrument_table_name(instrume: str, raw_table: str | None = None) -> str:
     """The instrument child table: ``raw_table`` or ``instrume.lower()``."""
     name = raw_table or instrume.strip().lower()
@@ -172,7 +194,7 @@ def raw_tables(schema_raw: str, instrument_table: str | None = None) -> tuple[Ta
     return primary, child
 
 
-def _optional_table(
+def optional_table(
     engine: Engine, name: str, schema: str | None, *columns: Column
 ) -> Table | None:
     """A table lnapgdb may not have created yet: None when it is not there."""
@@ -190,7 +212,7 @@ def delivered_frames(
     the nights under ``outroot`` made with ``config_hash``. A manifest that ``processed_load``
     records as loaded is skipped: ``processed_table`` speaks for its frames.
     """
-    loads = _optional_table(
+    loads = optional_table(
         engine, "processed_load", settings.db.schema_raw or None,
         Column("manifest_uuid", Text), Column("status", Text),
     )
@@ -227,6 +249,48 @@ def delivered_frames(
     return paths, names
 
 
+def problem_paths(engine: Engine, settings: Settings) -> set[str]:
+    """``raw_path`` of the raw files lnapgdb holds to be suspect or corrupted."""
+    schema = settings.db.schema_raw or None
+    table = optional_table(
+        engine, "raw_problem", schema, Column("raw_path", Text), Column("status", Text)
+    )
+    if table is None:
+        logger.warning(
+            "no raw_problem in schema %s: no raw frame is excluded as corrupted", schema
+        )
+        return set()
+    query = select(table.c.raw_path).where(table.c.status.in_(PROBLEM_STATUSES))
+    with engine.connect() as conn:
+        return {str(row[0]) for row in conn.execute(query)}
+
+
+def pinned_uuids(settings: Settings, schemas: Sequence[str]) -> set[str]:
+    """Every uuid in ``processed_pinned`` of ``schemas``: the files of any release, lower case.
+
+    Raises when the view of any of them cannot be read, so that the caller deletes nothing.
+    """
+    from robo43.db.session import make_engine
+
+    engine = make_engine(settings)
+    found: set[str] = set()
+    try:
+        for schema in schemas:
+            view = Table(
+                "processed_pinned",
+                MetaData(),
+                Column("produuid", Text),
+                Column("cat_uuid", Text),
+                schema=schema or None,
+            )
+            with engine.connect() as conn:
+                for row in conn.execute(select(view.c.produuid, view.c.cat_uuid)):
+                    found.update(str(value).lower() for value in row if value is not None)
+    finally:
+        engine.dispose()
+    return found
+
+
 def select_raw(
     engine: Engine,
     settings: Settings,
@@ -238,18 +302,21 @@ def select_raw(
     object: str | None = None,
     filter: str | None = None,
     raw_ids: Sequence[int] | None = None,
+    raw_paths: Sequence[str] | None = None,
     exptime_min: float | None = None,
     unprocessed_config_hash: str | None = None,
     limit: int | None = None,
     raw_table: str | None = None,
     outroot: str | Path | None = None,
+    exclude_problems: bool = True,
 ) -> list[RawFrame]:
     """Raw frames of ``instrume`` matching every given criterion, ordered by ``DATE-OBS``.
 
     ``unprocessed_config_hash`` drops frames that already have a current ``processed_table`` row
     (raw schema; a missing table means none) with that hash and a status of ``reduced`` /
     ``reduced_degraded``, and with ``outroot`` those of :func:`delivered_frames`.  Frames
-    without a ``raw_path`` cannot be processed and are never returned.
+    without a ``raw_path`` cannot be processed and are never returned, and with
+    ``exclude_problems`` neither are those of :func:`problem_paths`.
     """
     p, s = raw_tables(
         settings.db.schema_raw, instrument_table_name(instrume, raw_table)
@@ -273,13 +340,8 @@ def select_raw(
         .order_by(p.c["DATE-OBS"], p.c.id)
     )
 
-    nights: set[str] = set()
-    if night is not None:
-        nights = {parse_night(night)}
-    if night_range is not None:
-        in_range = set(_nights_between(*night_range))
-        nights = nights & in_range if night is not None else in_range
-    if night is not None or night_range is not None:
+    nights = nights_of(night, night_range)
+    if nights is not None:
         if not nights:
             return []
         query = query.where(or_(*[p.c.raw_path.like(f"%/{n}/%") for n in sorted(nights)]))
@@ -292,11 +354,13 @@ def select_raw(
         query = query.where(s.c["FILTER"] == filter)
     if raw_ids is not None:
         query = query.where(p.c.id.in_(list(raw_ids)))
+    if raw_paths is not None:
+        query = query.where(p.c.raw_path.in_(list(raw_paths)))
     if exptime_min is not None:
         query = query.where(p.c["EXPTIME"] >= exptime_min)
     if unprocessed_config_hash is not None:
         schema = settings.db.schema_raw or None
-        done = _optional_table(
+        done = optional_table(
             engine, "processed_table", schema,
             Column("raw_id", Integer), Column("config_hash", Text),
             Column("proc_status", Text), Column("is_current", Boolean),
@@ -330,35 +394,13 @@ def select_raw(
             if os.path.abspath(f.raw_path) not in paths  # noqa: PTH100
             and (f.night, f.filename) not in names
         ]
+    if exclude_problems:
+        bad = problem_paths(engine, settings)
+        n_before = len(frames)
+        frames = [f for f in frames if f.raw_path not in bad]
+        if len(frames) < n_before:
+            logger.warning(
+                "%d frame(s) skipped: raw file suspect or corrupted (raw_problem)",
+                n_before - len(frames),
+            )
     return frames[:limit] if limit is not None else frames
-
-
-def frames_by_path(
-    engine: Engine,
-    settings: Settings,
-    paths: Sequence[str],
-    *,
-    raw_table: str | None = None,
-) -> dict[str, RawFrame]:
-    """``raw_path -> RawFrame`` for the paths the database knows."""
-    if not paths:
-        return {}
-    primary, _ = raw_tables(settings.db.schema_raw)
-    query = select(primary.c.id, primary.c["INSTRUME"]).where(primary.c.raw_path.in_(list(paths)))
-    by_instrument: dict[str, list[int]] = {}
-    with engine.connect() as conn:
-        for row in conn.execute(query):
-            by_instrument.setdefault(row[1], []).append(row[0])
-
-    found: dict[str, Any] = {}
-    for instrume, ids in by_instrument.items():
-        for frame in select_raw(
-            engine,
-            settings,
-            instrume=instrume,
-            obstype=None,
-            raw_ids=ids,
-            raw_table=raw_table,
-        ):
-            found[frame.raw_path] = frame
-    return found

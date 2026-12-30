@@ -3,7 +3,10 @@
 With ``delivery.archive_root`` set, the stages work in ``<staging_root>/<instrument>/<night>``
 and :func:`deliver_night` moves the finished night to ``<archive_root>/<instrument>/<night>``:
 ``_proc.fits`` fz-compressed, everything else uncompressed, every file read back and verified
-before its staging copy is deleted.  The settings and the instrument profile used are kept under
+before its staging copy is deleted.  A replaced version that belongs to a release
+(``processed_pinned``, read from lnapgdb's database) is moved to ``<night>/superseded/<uuid>/``
+instead of being deleted, and so is every replaced version when that view cannot be read.  The
+settings and the instrument profile used are kept under
 ``<archive_root>/configs`` and ``<archive_root>/profiles`` and are never deleted.  Only
 committed code that is on ``origin`` delivers, and the delivered version is tagged.
 """
@@ -134,6 +137,10 @@ def restore_masters(settings: Settings, calibdir: str | os.PathLike[str]) -> lis
     Cleaning staging removed them; without this a re-run builds them again (same pixels, new
     ``PRODUUID``) and every delivery archives another full set.  The archived fz file is copied
     byte for byte and unpacked beside it, so products name it again.  Existing files stay.
+
+    Masters named in ``delivery.rebuild_masters`` (queued for reprocessing) are not brought
+    back, so the reduction builds them again; with a dark among them no dark is, since the
+    reduction builds the darks only as a set.
     """
     if not (delivery_enabled(settings) and settings.delivery.reuse_masters):
         return []
@@ -147,7 +154,14 @@ def restore_masters(settings: Settings, calibdir: str | os.PathLike[str]) -> lis
         entries = json.loads((target / MANIFEST_NAME).read_text())["masters"]
     except FileNotFoundError:
         return []
-    listed = [(Path(e["path"]), e["sha256"]) for e in entries]
+    rebuild = {uid.lower() for uid in settings.delivery.rebuild_masters}
+    queued = [e for e in entries if str(e.get("uuid")).lower() in rebuild]
+    if any(e["cal_type"].startswith("dark") for e in queued):
+        queued += [e for e in entries if e["cal_type"].startswith("dark")]
+    skipped = {e["path"] for e in queued}
+    if skipped:
+        logger.info("not restored, built again: %s", ", ".join(sorted(skipped)))
+    listed = [(Path(e["path"]), e["sha256"]) for e in entries if e["path"] not in skipped]
     # The cold-pixel maps are delivered but not listed, and a rebuilt mask needs them all:
     # take the newest version of each.
     coldpix = (target / "calib").rglob("coldpix_*.fits.fz")
@@ -487,6 +501,28 @@ def _value(header: fits.Header, key: str) -> str | None:
     return value or None
 
 
+def _safe_header(path: Path) -> fits.Header | None:
+    """:func:`_header`, or None for a damaged file: a reprocessing has to replace such files."""
+    try:
+        return _header(path)
+    except Exception as exc:
+        logger.warning("cannot read %s: %s", path, exc)
+        return None
+
+
+def _uuid_at(path: Path, card: str, previous: Sequence[Mapping[str, Any]]) -> str | None:
+    """The ``card`` of the archived ``path``; for a damaged file, as the last manifest had it."""
+    header = _safe_header(path)
+    if header is not None:
+        return _value(header, card)
+    for manifest in previous:
+        entries = [e for f in manifest["frames"] for e in (f["product"], f["catalog"])]
+        for entry in [*entries, *manifest["sequences"]]:
+            if entry and entry.get("path") == str(path):
+                return entry["uuid"]
+    return None
+
+
 def _calibrated(catalog: Path) -> bool:
     """The catalogue has a zero point."""
     with fits.open(catalog) as hdul:
@@ -499,9 +535,10 @@ def _calibrated(catalog: Path) -> bool:
 def _losses(old: Path, old_cat: Path, new: fits.Header, new_cat: Path | None) -> list[str]:
     """What the delivered product ``old`` and its catalogue have that the new version lacks."""
     lost = []
-    if _header(old).get("ASTRSOLV") is True and new.get("ASTRSOLV") is not True:
+    header = _safe_header(old)  # a damaged file has nothing that could be lost
+    if header is not None and header.get("ASTRSOLV") is True and new.get("ASTRSOLV") is not True:
         lost.append("astrometric solution")
-    if old_cat.is_file():
+    if old_cat.is_file() and _safe_header(old_cat) is not None:
         if new_cat is None:
             lost.append("catalogue")
         if _calibrated(old_cat) and (new_cat is None or not _calibrated(new_cat)):
@@ -553,7 +590,8 @@ def _superseded(
 ) -> dict[str, Any]:
     """One old version this delivery replaces (contract section 2).
 
-    ``file_state`` says what became of its file: ``deleted``, or ``kept`` (masters).
+    ``file_state`` says what became of its file: ``deleted``, ``kept`` (masters) or, set by
+    :func:`_mark_moved`, ``superseded`` (moved, with ``moved_to``).
     """
     return {
         "uuid": uid,
@@ -576,7 +614,8 @@ def _old_sha(
     path: Path, uid: str, card: str, previous: Sequence[Mapping[str, Any]]
 ) -> str | None:
     """sha256 of the version ``uid`` that is, or (interrupted delivery) was, at ``path``."""
-    if path.is_file() and _value(_header(path), card) == uid:
+    header = _safe_header(path) if path.is_file() else None
+    if header is not None and _value(header, card) == uid:
         return sha256_file(path)
     for manifest in previous:
         entries = [e for f in manifest["frames"] for e in (f["product"], f["catalog"])]
@@ -618,6 +657,103 @@ def _replaced_masters(
                 )
             )
     return replaced
+
+
+# --------------------------------------------------------------------------- released files
+
+
+def _release_pins(
+    settings: Settings, manifests: Sequence[Mapping[str, Any]]
+) -> tuple[set[str] | None, str | None]:
+    """The uuids of every file of any release, or ``(None, why)`` when that cannot be known.
+
+    Asked in every schema the night's manifests were selected from.
+    """
+    schemas = sorted({str(m["source_schema"]) for m in manifests if m.get("source_schema")})
+    try:
+        from robo43.db.query import pinned_uuids  # needs the [db] extra
+
+        return pinned_uuids(settings, schemas or [settings.db.schema_raw]), None
+    except Exception as exc:  # whatever the reason: a deletion cannot be undone
+        lines = str(getattr(exc, "orig", None) or exc).strip().splitlines()
+        return None, f"{type(exc).__name__}: {lines[0] if lines else ''}"
+
+
+def _doomed(
+    pending: Sequence[_Item], obsolete: Sequence[Path], previous: Sequence[Mapping[str, Any]]
+) -> list[tuple[Path, str | None]]:
+    """``(path, uuid)`` of the archived files about to be overwritten or removed."""
+    found = []
+    for item in pending:
+        if item.kind == "master" or not item.final.is_file():
+            continue
+        card = "CATUUID" if item.kind == "catalog" else "PRODUUID"
+        uid = _uuid_at(item.final, card, previous)
+        if uid is None or uid != item.uuid:
+            found.append((item.final, uid))
+    found += [(p, _uuid_at(p, "CATUUID", previous)) for p in obsolete if p.is_file()]
+    return found
+
+
+def _keep(path: Path, kept: Path) -> None:
+    """Give ``path`` a verified second name (else a copy) before it is replaced or removed."""
+    digest = sha256_file(path)
+    if not kept.is_file():
+        kept.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.link(path, kept)
+        except OSError:  # a file system without hard links
+            partial = kept.with_name(f".{kept.name}.partial")
+            try:
+                shutil.copy2(path, partial)
+                partial.replace(kept)
+            finally:
+                partial.unlink(missing_ok=True)
+    if sha256_file(kept) != digest:
+        msg = f"{kept} does not hold what {path} holds; nothing in the archive was replaced"
+        raise DeliveryError(msg)
+
+
+def _keep_released(
+    settings: Settings,
+    target: Path,
+    doomed: Sequence[tuple[Path, str | None]],
+    manifests: Sequence[Mapping[str, Any]],
+) -> list[str]:
+    """Move what must survive to ``<night>/superseded/<uuid>/``; return the warnings.
+
+    Kept: every released file, every file whose uuid cannot be told, and, when the releases
+    cannot be read, every file (a deletion cannot be undone).
+    """
+    if not doomed:
+        return []
+    pinned, why = _release_pins(settings, manifests)
+    warnings = []
+    if pinned is None:
+        warnings.append(
+            f"processed_pinned could not be read ({why}): every replaced file is moved to "
+            f"{SUPERSEDED_DIR}/, nothing is deleted"
+        )
+    for path, uid in doomed:
+        if pinned is not None and uid is not None and uid.lower() not in pinned:
+            continue
+        if uid is None:
+            warnings.append(f"{path} has no readable uuid: it is moved, not deleted")
+        folder = uid or f"unknown-{sha256_file(path)[:16]}"
+        _keep(path, target / SUPERSEDED_DIR / folder / path.name)
+    for text in warnings:
+        logger.error("%s", text)
+    return warnings
+
+
+def _mark_moved(entries: Iterable[dict[str, Any]], target: Path) -> None:
+    """``file_state`` ``superseded`` and ``moved_to`` for the versions found moved."""
+    for entry in entries:
+        if entry["kind"] == "master":
+            continue
+        moved = target / SUPERSEDED_DIR / entry["uuid"] / Path(entry["path"]).name
+        if moved.is_file():
+            entry.update(file_state="superseded", sha256=sha256_file(moved), moved_to=str(moved))
 
 
 def _masters(
@@ -803,7 +939,7 @@ def deliver_night(
         entry = frame["product"]
         if entry is None:
             old = target / f"{proc_filename(frame['rawpath'])}.fz"
-            current = _value(_header(old), "PRODUUID") if old.is_file() else None
+            current = _uuid_at(old, "PRODUUID", previous) if old.is_file() else None
             frame["current_product_uuid"] = current
             continue
         source = _resolved(entry["path"])
@@ -819,13 +955,12 @@ def deliver_night(
         # PRODSUPR of a delivered product names the archived version it replaces.
         replaced = None
         if final.is_file():
-            old_header = _header(final)
-            replaced = _value(old_header, "PRODUUID")
+            replaced = _uuid_at(final, "PRODUUID", previous)
             if replaced == item.uuid:
-                replaced = _value(old_header, "PRODSUPR")
+                replaced = _value(_header(final), "PRODSUPR")
         name = source.name.removesuffix("_proc.fits") + "_cat.fits"
         old_cat = target / name
-        old_uuid = _value(_header(old_cat), "CATUUID") if old_cat.is_file() else None
+        old_uuid = _uuid_at(old_cat, "CATUUID", previous) if old_cat.is_file() else None
         catalog = None
         if frame["catalog"] is not None:
             cat = frame["catalog"]
@@ -833,7 +968,7 @@ def deliver_night(
                 "catalog", _resolved(cat["path"]), old_cat, cat["sha256"], cat["uuid"]
             )
             _check_source(catalog)
-        if not item.done and final.is_file() and _value(_header(final), "PRODUUID") != item.uuid:
+        if not item.done and final.is_file() and _uuid_at(final, "PRODUUID", previous) != item.uuid:
             new_cat = None if catalog is None else catalog.source
             lost = _losses(final, old_cat, header, new_cat)
             if lost and not force_replace:
@@ -870,7 +1005,10 @@ def deliver_night(
                 superseded.append(
                     _superseded(old_uuid, old_cat, "catalog", catalog.uuid, sha_was)
                 )
-        elif old_uuid and _value(_header(old_cat), "PARNUUID") != item.uuid:
+        elif old_uuid and (
+            (old_primary := _safe_header(old_cat)) is None
+            or _value(old_primary, "PARNUUID") != item.uuid
+        ):
             obsolete.append(old_cat)
             sha_was = _old_sha(old_cat, old_uuid, "CATUUID", previous)
             superseded.append(_superseded(old_uuid, old_cat, "catalog", None, sha_was))
@@ -897,11 +1035,15 @@ def deliver_night(
             continue
         replaced = None
         if final.is_file():
-            old_header = _header(final)
-            replaced = _value(old_header, "PRODUUID")
+            old_header = _safe_header(final)
+            replaced = _uuid_at(final, "PRODUUID", previous)
             if replaced == item.uuid:
-                replaced = _value(old_header, "PRODSUPR")
-            elif _value(old_header, "STATUS") == "OK" and sequence["status"] != "ok":
+                replaced = _value(_header(final), "PRODSUPR")
+            elif (
+                old_header is not None
+                and _value(old_header, "STATUS") == "OK"
+                and sequence["status"] != "ok"
+            ):
                 # A failed attempt never replaces a good product.
                 dropped.append(source)
                 sequence.update(
@@ -970,7 +1112,7 @@ def deliver_night(
         _write_once(root / "profiles" / f"{sha}.toml", data)
     tag = tag_release(robo43.git_sha()) if frozen and settings.delivery.tag else None
 
-    # -- write and verify beside the final names, then rename
+    # -- write and verify beside the final names, keep what is released, then rename
     pending = [i for i in items if not i.done]
     try:
         for item in pending:
@@ -989,6 +1131,9 @@ def deliver_night(
             else:
                 _copy_tables(item.source, item.partial, item.cards, paths)
                 _verify_tables(item.source, item.partial)
+        warnings = _keep_released(
+            settings, target, _doomed(pending, obsolete, previous), [manifest, *previous]
+        )
         for item in pending:
             if item.partial.is_file():
                 item.partial.replace(item.final)
@@ -1024,6 +1169,9 @@ def deliver_night(
     for entry in manifest["masters"]:
         describe(entry, masters[_resolved(entry["path"])])
     superseded += _replaced_masters(manifest["masters"], previous)
+    _mark_moved(superseded, target)
+    if warnings:
+        manifest["warnings"] = warnings
     manifest.update(
         manifest_uuid=new_uuid(),
         created_utc=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),

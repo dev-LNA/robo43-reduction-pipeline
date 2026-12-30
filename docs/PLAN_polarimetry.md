@@ -122,6 +122,9 @@ One FITS file per sequence, `<night>/<object>_<filter>_<first-raw-stem>_pol.fits
 
 ## 5. Database (schema `settings.db.schema_reduced`, created by `db init`)
 
+*Removed with contract v1.8 (2026-12-30): robo43 creates and writes no table; lnapgdb loads the
+sequences from the manifest.*
+
 * `polarimetry_sequence`: id, run_id, instrume, night, object, filter/channel, retarder
   (`half`/`quarter`), n_positions, positions, exptime, beam_dx/dy and scatter, n_pairs,
   theta0, product_path, checksum, config_hash, status, fail_flags, created_at; UNIQUE

@@ -1,6 +1,7 @@
-"""A SQLite stand-in for lnadb: stub raw tables in an attached ``dev`` schema (no live database).
+"""A SQLite stand-in for lnadb: stub tables in an attached ``dev`` schema (no live database).
 
 The raw column names are lnadb's own (quoted upper case, with the hyphen in ``"DATE-OBS"``).
+The others are the lnapgdb loader's tables that robo43 reads, with the columns it reads.
 """
 
 from __future__ import annotations
@@ -10,12 +11,11 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-from sqlalchemy import create_engine, event, func, select, text
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.pool import StaticPool
 
 from robo43.config import DatabaseSettings, Settings
-from robo43.db.models import TABLE_NAMES, build_metadata, create_tables, reduced_tables
 from robo43.logging_setup import ROOT_LOGGER_NAME
 
 _RAW_DDL = (
@@ -27,6 +27,14 @@ _RAW_DDL = (
         id INTEGER PRIMARY KEY REFERENCES primary_table(id) ON DELETE CASCADE,
         "FILTER" TEXT, "INSTMODE" TEXT)""",
 )
+
+_LNAPGDB_DDL = {
+    "processed_table": "raw_id INTEGER, config_hash TEXT, proc_status TEXT, is_current BOOLEAN",
+    "processed_reproc": "id INTEGER PRIMARY KEY, kind TEXT, rawpath TEXT, raw_id INTEGER, "
+    "uuid TEXT, night TEXT, instrume TEXT, requested_at TEXT, status TEXT",
+    "raw_problem": "raw_path TEXT PRIMARY KEY, status TEXT",
+    "processed_pinned": "produuid TEXT, cat_uuid TEXT",
+}
 
 
 @contextmanager
@@ -43,11 +51,11 @@ def restored_logging() -> Iterator[None]:
 
 
 def db_settings(**changes) -> Settings:
-    return Settings(db=DatabaseSettings(schema_raw="dev", schema_reduced="dev"), **changes)
+    return Settings(db=DatabaseSettings(schema_raw="dev"), **changes)
 
 
 def make_engine(*, tables: bool = True) -> Engine:
-    """In-memory SQLite with ``dev`` attached, foreign keys on, raw (and new) tables."""
+    """In-memory SQLite with ``dev`` attached, foreign keys on, raw (and lnapgdb's) tables."""
     engine = create_engine("sqlite://", poolclass=StaticPool)
 
     @event.listens_for(engine, "connect")
@@ -60,9 +68,49 @@ def make_engine(*, tables: bool = True) -> Engine:
     with engine.begin() as conn:
         for statement in _RAW_DDL:
             conn.execute(text(statement))
-    if tables:
-        create_tables(engine, db_settings())
+        if tables:
+            for name, columns in _LNAPGDB_DDL.items():
+                conn.execute(text(f"CREATE TABLE dev.{name} ({columns})"))
     return engine
+
+
+def execute(engine: Engine, statement: str, **values) -> None:
+    with engine.begin() as conn:
+        conn.execute(text(statement), values)
+
+
+def add_request(
+    engine: Engine,
+    kind: str,
+    *,
+    night: str = "2025-11-07",
+    rawpath: str | None = None,
+    uuid: str | None = None,
+    instrume: str | None = "SPLUSINST",
+    status: str = "pending",
+) -> None:
+    execute(
+        engine,
+        "INSERT INTO dev.processed_reproc (kind, rawpath, uuid, night, instrume, requested_at,"
+        " status) VALUES (:kind, :rawpath, :uuid, :night, :instrume, '2025-11-09', :status)",
+        kind=kind, rawpath=rawpath, uuid=uuid, night=night, instrume=instrume, status=status,
+    )
+
+
+def add_problem(engine: Engine, raw_path: str, status: str) -> None:
+    execute(
+        engine,
+        "INSERT INTO dev.raw_problem (raw_path, status) VALUES (:p, :s)",
+        p=raw_path, s=status,
+    )
+
+
+def pin(engine: Engine, produuid: str | None = None, cat_uuid: str | None = None) -> None:
+    execute(
+        engine,
+        "INSERT INTO dev.processed_pinned (produuid, cat_uuid) VALUES (:p, :c)",
+        p=produuid, c=cat_uuid,
+    )
 
 
 def add_raw(
@@ -102,18 +150,10 @@ def add_raw(
     return raw_path
 
 
-def table(name: str):
-    return reduced_tables(build_metadata("dev", "dev"))[name]
-
-
-def rows(engine: Engine, name: str) -> list[dict]:
-    with engine.connect() as conn:
-        return [dict(r._mapping) for r in conn.execute(select(table(name)))]
-
-
 def counts(engine: Engine) -> dict[str, int]:
+    """Rows of each lnapgdb table: robo43 must leave them as they are."""
     with engine.connect() as conn:
         return {
-            name: conn.execute(select(func.count()).select_from(table(name))).scalar_one()
-            for name in TABLE_NAMES
+            name: conn.execute(text(f"SELECT count(*) FROM dev.{name}")).scalar_one()
+            for name in _LNAPGDB_DDL
         }

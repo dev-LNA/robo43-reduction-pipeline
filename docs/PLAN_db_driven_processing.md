@@ -1,6 +1,10 @@
 # Plan: database-driven processing (lnadb)
 
 **Status:** implemented on branch `db-driven` and tested live on 2026-12-26 (`docs/REPORT_db_driven_t80s_20251107.md`).
+**Superseded in part** (2026-12-30, contract v1.8): lnapgdb owns and writes the processed tables.
+`db init`, `db ingest`, `db/models.py`, `db/ingest.py` and `db.schema_reduced` are removed, and
+robo43 writes no table. Sections 2, 3.5, 3.4 (`init`, `ingest`, run rows) and 6 are history;
+see `docs/CONTRACT_lnapgdb.md`.
 **Goal:** the pipeline gets a second front end. Instead of being handed files, it asks the
 lnadb database (`lnapgdb`, PostgreSQL 17 on 127.0.0.1) which raw frames to process. It then
 runs the normal reduce → astrometry → photometry stages on them and writes what it made back

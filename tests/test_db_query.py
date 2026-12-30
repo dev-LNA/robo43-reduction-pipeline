@@ -11,7 +11,6 @@ pytest.importorskip("sqlalchemy")
 from sqlalchemy import text
 
 from robo43.db.query import (
-    frames_by_path,
     instrument_table_name,
     night_of,
     parse_night,
@@ -63,31 +62,41 @@ def test_row_carries_the_child_table_columns(engine):
     frame = select_raw(engine, stub.db_settings(), instrume="SPLUSINST", raw_ids=[2])[0]
     assert (frame.filter, frame.instmode, frame.telescop) == ("G", "PHOTOMETRY", "T80S")
     assert frame.night == "20251107"
-    assert frames_by_path(engine, stub.db_settings(), [frame.raw_path, "/nowhere"]) == {
-        frame.raw_path: frame
-    }
+    assert _ids(engine, raw_paths=[frame.raw_path, "/nowhere"]) == [2]
 
 
 def test_unprocessed_keeps_frames_without_a_good_row(engine):
-    frame_table = stub.table("processed_table")
-    with engine.begin() as conn:
-        for raw_id, status, config, current in (
-            (1, "reduced", "h1", True), (2, "reduction_error", "h1", True),
-            (4, "reduced_degraded", "h2", True), (5, "reduced", "h1", False),
-        ):
-            conn.execute(frame_table.insert().values(
-                raw_id=raw_id, instmode="PHOTOMETRY", proc_status=status,
-                pipeline_version="v", config_hash=config, is_current=current,
-            ))
+    for raw_id, status, config, current in (
+        (1, "reduced", "h1", True), (2, "failed", "h1", True),
+        (4, "reduced_degraded", "h2", True), (5, "reduced", "h1", False),
+    ):
+        stub.execute(
+            engine,
+            "INSERT INTO dev.processed_table (raw_id, config_hash, proc_status, is_current)"
+            " VALUES (:r, :c, :s, :i)",
+            r=raw_id, c=config, s=status, i=current,
+        )
     assert _ids(engine, unprocessed_config_hash="h1") == [2, 4, 5]
     assert _ids(engine, unprocessed_config_hash="h2") == [2, 1, 5]
 
 
-def test_a_missing_processed_table_means_nothing_processed(caplog):
+def test_missing_lnapgdb_tables_exclude_nothing_with_warnings(caplog):
     engine = stub.make_engine(tables=False)
     stub.add_raw(engine, 1, f"{N1}/a.fits.fz")
     assert _ids(engine, unprocessed_config_hash="h1") == [1]
-    assert [r.levelname for r in caplog.records] == ["WARNING"]
+    assert [r.levelname for r in caplog.records] == ["WARNING", "WARNING"]
+    assert "no processed_table" in caplog.text and "no raw_problem" in caplog.text
+
+
+def test_suspect_and_corrupted_raw_files_are_not_selected(engine, caplog):
+    stub.add_problem(engine, f"{N1}/a.fits.fz", "suspect")
+    stub.add_problem(engine, f"{N1}/b.fits.fz", "corrupted")
+    stub.add_problem(engine, f"{N2}/c.fits.fz", "cleared")
+    assert _ids(engine) == [4, 5]
+    assert "2 frame(s) skipped" in caplog.text
+    # Excluded before --limit, and only when asked for.
+    assert _ids(engine, limit=1) == [4]
+    assert _ids(engine, exclude_problems=False) == [2, 1, 4, 5]
 
 
 def _write_manifest(path, uid, night, frames, config="h1"):

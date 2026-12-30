@@ -1,6 +1,6 @@
 # robo43 → lnapgdb processed-data contract
 
-Version 1.7 (draft for implementation), 2026-12-29; 1.1 adds lnapgdb's review: `RA_deg`/`DEC_deg`,
+Version 1.8 (draft for implementation), 2026-12-30; 1.1 adds lnapgdb's review: `RA_deg`/`DEC_deg`,
 uniform flux unit, manifest `source_schema`; 1.2 fixes the PSF columns (per-frame PSF at detected
 positions; per-night forced PSF stays in relphot for now); 1.3 adds `manifests/`, `ORCMB`/`ORREJ`, RAWFILE
 from the raw header's `FILENAME` card; 1.4 makes the calibration invertible from the product alone
@@ -17,9 +17,14 @@ area, `_proc.fits.fz` in a permanent archive, re-runs from raw with the replaced
 kept settings and instrument profiles, frozen code, masters archived as lossless fz, and no
 replacement by a version that lost calibration (manifest `frozen`, `delivery`, `refused`,
 per-product `config` and `profile`, card `INSTPSHA`; it replaces the in-place and `superseded/`
-rules of 1.6.1; no column changes). Decided by the user: robo43 delivers files;
+rules of 1.6.1; no column changes); 1.8 adds lnapgdb's requests R3 and R4: a replaced version that
+belongs to a release is moved to `superseded/<uuid>/` instead of deleted, and nothing is deleted
+when `processed_pinned` cannot be read (§6.7; `file_state` `superseded`, `moved_to`, manifest
+`warnings`), `db run --reprocess-queue` processes what `processed_reproc` asks for (§6.12), raw
+files listed in `raw_problem` are not selected (§8) and are left out of calibration masters, and `db init` / `db ingest` are removed, so
+robo43 writes no table (no column changes). Decided by the user: robo43 delivers files;
 lnapgdb loads them and is the only writer of processed, calibration and photometry rows. robo43
-still reads `primary_table` to select frames. One batch = one delivered night (or run), closed by
+only reads: `primary_table` to select frames and the loader's tables of §8. One batch = one delivered night (or run), closed by
 its manifest; robo43 calls lnapgdb's loader (working name `load-processed <manifest>`) once,
 after the manifest is written. Until that entry point exists robo43 only writes the manifest.
 
@@ -43,6 +48,7 @@ robo43's configuration):
         <raw stem>_cat.fits         # per-frame source catalogue (astrometry-solved frames only)
         calib/[cfg_<key>/]<name>.<sha8>.fits.fz  # masters and cold-pixel maps, lossless fz; never rewritten
         polarimetry/<object>_<filter>_<first raw stem>_pol.fits      # per-sequence polarimetry (§5b)
+        superseded/<uuid>/<name>    # replaced versions that are kept (released ones, §6.7)
 ```
 
 `<instrument>` is the instrument profile name (`t80s`, `robo43`, `cam1`). The stages work in
@@ -60,9 +66,10 @@ In a polarimetry file name `<object>` is the normalised object name (lower case,
 `_` or `-`), `<first raw stem>` is the name of the sequence's first input product without `_proc`
 and the extension, and characters outside `A-Za-z0-9.+_-` are dropped.
 
-The archive holds one version of every product. A reprocessing that FAILS leaves the delivered
-product in place (its manifest entry reports the failed attempt and points to the product that
-stays current); a successful one replaces it, and the old file is deleted (§6.7).
+The archive holds one current version of every product. A reprocessing that FAILS leaves the
+delivered product in place (its manifest entry reports the failed attempt and points to the product
+that stays current); a successful one replaces it, and the old file is deleted, or moved to
+`superseded/<uuid>/` when it belongs to a release (§6.7).
 
 Without `delivery.archive_root` robo43 writes a night under `<outroot>/<YYYYMMDD>/` and changes it
 in place, as before 1.7. Such a manifest has no `frozen` key and is not a delivery under this
@@ -93,9 +100,11 @@ contract.
   "frames":  [ { …frame entry, §2.2… } ],
   "sequences": [ { …polarimetry sequence entry, §2.3… } ],
   "superseded": [ {"uuid": "…", "kind": "product|catalog|sequence|master", "path": "…/<file>",
-                   "sha256": "…", "superseded_by": "uuid", "file_state": "deleted|kept"} ],
+                   "sha256": "…", "superseded_by": "uuid", "file_state": "deleted|kept|superseded",
+                   "moved_to": "…/superseded/<uuid>/<file>"} ],
   "refused": [ {"rawfile": "…", "rawpath": "…", "current_product_uuid": "uuid",
-                "lost": ["zero point"], "staged": "…/<file>"} ]
+                "lost": ["zero point"], "staged": "…/<file>"} ],
+  "warnings": [ "…" ]
 }
 ```
 
@@ -105,11 +114,14 @@ when tagging was switched off or the delivery is not frozen). `superseded` lists
 this delivery replaces**: `uuid` (its `PRODUUID`, or `CATUUID` for a catalogue), `path` and
 `sha256` (where its file was in the archive and what it held; the path usually holds the successor
 now), `superseded_by` (the `uuid` that replaces it; null for a catalogue that has no successor) and
-`file_state`: `deleted` for products, catalogues and polarimetry products; `kept` for a master,
-whose file stays because other products name it (listed when another version takes its place, e.g.
-after `delivery.reuse_masters = false`). A later version of this contract may add the state
-`superseded`, with the new path of a version moved instead of deleted; a loader should not assume
-these two are the only ones. `refused` lists new
+`file_state`: `deleted` or `superseded` for products, catalogues and polarimetry products; `kept`
+for a master, whose file stays because other products name it (listed when another version takes its
+place, e.g. after `delivery.reuse_masters = false`). `superseded` means the old file was moved, not
+deleted (§6.7): `path` is still where it was, the added key `moved_to` is where it is now, and
+`sha256` describes it there; no other state has `moved_to`. A loader should not assume these three
+states are the only ones. `warnings` is absent unless the delivery has something to report about the
+archive itself (the releases could not be read, or a replaced file had no readable uuid).
+`refused` lists new
 versions this delivery held back (§6.7); those frames are not in `frames`, their delivered files are
 untouched and the loader changes nothing for them (a refused polarimetry sequence has `sequence`,
 `lost` and `staged`).
@@ -401,7 +413,7 @@ and the binary tables `POLSRC`, `POLAPER`, `POLFRAME`, `POLPOS`. Pixel coordinat
 
 | cards | meaning |
 |---|---|
-| `PRODUUID`, `PRODSUPR` | uuid4 of this version; the delivered version it replaced (absent for a first version; the replaced file is deleted, §6.7) |
+| `PRODUUID`, `PRODSUPR` | uuid4 of this version; the delivered version it replaced (absent for a first version; the replaced file is deleted or, if released, moved, §6.7) |
 | `PROCSTAT`, `STATUS`, `FAILFLAG` | `ok`/`failed`, the same in capitals, §3 bits |
 | `PIPEVER`, `PIPEGIT`, `PIPECFG`, `PIPEDATE`, `POLCFG` | as §4.1; `POLCFG` hashes `[polarimetry]` + `PIPECFG` |
 | `INSTPROF`, `INSTPVER`, `TELESCOP`, `INSTRUME` | from the inputs |
@@ -509,8 +521,18 @@ A failed attempt never replaces a product whose `STATUS` is `OK` (§1, §2.3).
    The manifest's paths and `sha256` are those of the archive files.
 7. **Re-runs after delivery start from the raw frame** in staging; a delivered file is never
    decompressed and modified. The new product has a new `PRODUUID` and `PRODSUPR` = the replaced
-   one. Once the new version is delivered and verified the old file is DELETED; the archive keeps
-   no superseded copy. The manifest lists each replaced version under `superseded` (§2). **A new
+   one. Once the new version is delivered and verified the old file is DELETED, unless it belongs
+   to a release: a version whose uuid (`PRODUUID` of a product or sequence, `CATUUID` of a
+   catalogue) appears in either column of `processed_pinned` is MOVED to
+   `<night>/superseded/<uuid>/<name>`, verified there by sha256 before its old name is taken, and
+   listed with `file_state` `superseded` and `moved_to`. The view is read at delivery in every
+   schema the night's manifests name as `source_schema` (else the configured one). **Fail
+   closed:** when it cannot be read (no database configured, no `[db]` extra, connection error,
+   missing view or privilege) EVERY replaced file is moved in the same way and nothing is deleted;
+   the delivery logs an error and says so in the manifest's `warnings`. A file whose uuid cannot
+   be told is moved too (to `superseded/unknown-<sha256, 16 digits>/`). Nothing under
+   `superseded/` is ever deleted or overwritten by robo43. The manifest lists each replaced
+   version under `superseded` (§2). **A new
    version that lost something the delivered one has is refused**: its catalogue, its zero point
    (`ZP` with `ZPMETH` not `none`) or its astrometric solution (`ASTRSOLV`). The delivered files
    stay, the new ones stay in staging with their masters, the rest of the night is delivered, the
@@ -520,7 +542,7 @@ A failed attempt never replaces a product whose `STATUS` is `OK` (§1, §2.3).
    attempt never replaces a product whose `STATUS` is `OK`. `db run` needs `--clobber` to redo a
    delivered frame and refuses a run without `reduce` on one. The loader updates the frame's rows
    to the new `PRODUUID`, `path` and `sha256`, and records the replaced `PRODUUID` as superseded,
-   its file gone. The masters of the night's last delivery are copied back into staging, unpacked
+   its file gone or moved. The masters of the night's last delivery are copied back into staging, unpacked
    and reused, so a re-run has the same calibrations and names the same files
    (`delivery.reuse_masters = false` builds them again).
 8. **Reproducibility.** Each delivery keeps the settings that `PIPECFG` hashes as
@@ -536,7 +558,7 @@ A failed attempt never replaces a product whose `STATUS` is `OK` (§1, §2.3).
    nothing if the push fails. `--allow-unfrozen` (tests and development) delivers anyway, without a
    tag, and marks the manifest `"frozen": false`.
 10. **Delivered files are final.** Each manifest's `path` and `sha256` describe a file exactly as
-   it stays on disk until a later delivery replaces it. Anything else that changes a delivered file
+   it stays on disk until a later delivery replaces it (a moved file keeps its bytes). Anything else that changes a delivered file
    (compression, header edits) invalidates its sha256; `robo43 manifest` refuses the archive.
    (Pre-contract nights such as T80S 20261026, compressed by relphot's own scripts, are not
    deliveries under this contract.)
@@ -545,14 +567,41 @@ A failed attempt never replaces a product whose `STATUS` is `OK` (§1, §2.3).
    `profile`, and `polarimetry_config` for sequences; a catalogue's are its frame product's),
    together with `path` and `sha256`. These are what allow a superseded product to be made again
    after its file is deleted.
+12. **Reprocess queue.** `db run --reprocess-queue` selects the `pending` rows of
+   `processed_reproc` of the run's schema and `--instrume`, and processes what they need from raw
+   (`reduce` must be in `--stages`; `--clobber` is implied; a version that lost calibration is
+   still refused, §6.7). `frame`: the raw frame `rawpath`. `sequence`: every input frame of the
+   sequence `uuid`, as the night's manifests list them, with the polarimetry stage added; none of
+   them when one is unusable. `master`: the frames whose current product names the master `uuid`
+   (every `OBJECT` frame of the night when no manifest names it); the master is not reused, so it
+   is built again under a new `PRODUUID` and listed under `superseded` with `file_state` `kept`.
+   A dark master takes the night's other darks with it. The other selection options narrow the
+   queue (`--limit` counts requests; `--unprocessed` is refused). A request is skipped, and the
+   reason logged, when its raw frame is not in the raw tables, is missing on disk or is in
+   `raw_problem`, or when a manifest already lists its `uuid` as superseded (it is waiting to be
+   loaded). robo43 does not change the table: the loader closes a request when a later manifest
+   delivers a verified file.
 
 ## 7. What changes in robo43
 
 * `robo43 db run` stops ingesting: it selects frames from lnadb, runs the stages, writes the
-  manifest and (later) calls the loader. `robo43 db ingest` and robo43's own `dev` tables are
-  left in place but no longer used by `db run`.
+  manifest and (later) calls the loader. `robo43 db init`, `db ingest` and the tables robo43
+  created for them are gone (1.8).
 * Every frame the run was asked to process gets a manifest entry, including frames that fail before
   reduction (bits 0, 2, 5).
 * Photometry: apertures become diameters 1.5-12″ (`photometry.aperture_diameters_arcsec`),
   the separate catalogue file is written for solved frames, PSF photometry is added, and the
   Gaia calibration (XP synthetic photometry, falling back to Gaia photometry) is on by default.
+
+## 8. What robo43 reads
+
+All in the schema of the raw tables; robo43 writes none of them.
+
+| table | columns read | use | when it is not there |
+|---|---|---|---|
+| `primary_table`, instrument table | §2.2 identity, `FILTER`, `INSTMODE`, `raw_path` | frame selection | error |
+| `processed_table` | `raw_id`, `config_hash`, `proc_status`, `is_current` | `--unprocessed` | nothing counts as processed (warning) |
+| `processed_load` | `manifest_uuid`, `status` | `--unprocessed` | every manifest counts as not loaded |
+| `raw_problem` | `raw_path`, `status` | `db list` / `db run` leave out `suspect` and `corrupted` raw files and log how many; masters built during `db run` leave out such bias and flat frames (logged); `cleared` ones are selected and used | nothing is left out (warning) |
+| `processed_reproc` | `id`, `kind`, `rawpath`, `raw_id`, `uuid`, `night`, `instrume`, `requested_at`, `status` | `--reprocess-queue` (§6.12) | error |
+| `processed_pinned` | `produuid`, `cat_uuid` | delivery (§6.7) | every replaced file is kept (error in the log) |

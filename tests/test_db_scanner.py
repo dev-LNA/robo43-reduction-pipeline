@@ -15,6 +15,8 @@ import pytest
 
 pytest.importorskip("sqlalchemy")
 
+from sqlalchemy.exc import SQLAlchemyError
+
 import robo43.cli.db as cli_db
 from robo43.calib.pool import NightScanner
 from robo43.cli.main import main
@@ -61,7 +63,7 @@ def _capture():
 
 def _db_settings(schema_raw: str = "dev", **db):
     return _settings().replace(
-        db=DatabaseSettings(schema_raw=schema_raw, schema_reduced="dev", **db)
+        db=DatabaseSettings(schema_raw=schema_raw, **db)
     )
 
 
@@ -211,7 +213,6 @@ def test_stage_flags_turn_on_db_pooling(tmp_path, capsys):
     line = next(item for item in lines if item.startswith("[20251107 reduce]"))
     on = "--set db.calib_pool_from_db=true"
     assert "--set db.schema_raw=dev" in line
-    assert "--set db.schema_reduced=dev" in line
     assert on in line
     user_off = "--set db.calib_pool_from_db=false"
     assert line.index(on) < line.index(user_off)
@@ -233,3 +234,78 @@ def test_cache_and_summary(night):
     assert scanner.skipped_by_db == 4
     assert scanner.scanned == [root]
     assert "skipped by the database" in scanner.summary()
+
+
+def test_problem_frames_are_excluded(night, caplog):
+    root, files = night
+    engine = stub.make_engine()
+    _register(engine, files)
+    stub.add_problem(engine, str(files["bias"][0]), "corrupted")
+    stub.add_problem(engine, str(files["flat"][0]), "suspect")
+    stub.add_problem(engine, str(files["bias"][1]), "cleared")
+    scanner = DbNightScanner(_profile(), _db_settings(), engine)
+
+    with caplog.at_level(logging.WARNING, logger=_LOGGER):
+        frames = scanner.calib_frames(root)
+
+    names = _names(frames)
+    assert files["bias"][0].name not in names
+    assert files["flat"][0].name not in names
+    assert files["bias"][1].name in names
+    assert len(frames) == 3
+    assert scanner.excluded_as_problem == 2
+    assert "raw file suspect or corrupted (raw_problem)" in caplog.text
+    assert "2 raw file(s) skipped as suspect or corrupted" in scanner.summary()
+
+
+def test_problem_match_by_resolved_path(tmp_path, night):
+    root, files = night
+    engine = stub.make_engine()
+    _register(engine, files)
+    link = tmp_path / "linked_night"
+    link.symlink_to(root, target_is_directory=True)
+    stub.add_problem(engine, str((root / files["bias"][0].name).resolve()), "suspect")
+    scanner = DbNightScanner(_profile(), _db_settings(), engine)
+
+    frames = scanner.calib_frames(link)
+
+    assert files["bias"][0].name not in _names(frames)
+    assert len(frames) == 4
+    assert scanner.excluded_as_problem == 1
+
+
+def test_no_raw_problem_table_excludes_nothing(night):
+    root, files = night
+    engine = stub.make_engine(tables=False)
+    _register(engine, files)
+    settings = _db_settings()
+
+    disk_frames = NightScanner(_profile(), settings).calib_frames(root)
+    scanner = DbNightScanner(_profile(), settings, engine)
+    db_frames = scanner.calib_frames(root)
+
+    assert _names(db_frames) == _names(disk_frames)
+    assert scanner.excluded_as_problem == 0
+    assert scanner._db_failed is False
+
+
+def test_problem_lookup_failure_excludes_nothing(night, monkeypatch, caplog):
+    root, files = night
+    engine = stub.make_engine()
+    _register(engine, files)
+    stub.add_problem(engine, str(files["bias"][0]), "corrupted")
+
+    def _fail(*_args, **_kwargs):
+        raise SQLAlchemyError("connection lost")
+
+    monkeypatch.setattr("robo43.db.scanner.problem_paths", _fail)
+    disk_frames = NightScanner(_profile(), _db_settings()).calib_frames(root)
+    scanner = DbNightScanner(_profile(), _db_settings(), engine)
+
+    with caplog.at_level(logging.WARNING, logger=_LOGGER):
+        frames = scanner.calib_frames(root)
+
+    assert _names(frames) == _names(disk_frames)
+    assert scanner.excluded_as_problem == 0
+    assert "cannot read raw_problem" in caplog.text
+    assert scanner._db_failed is True
