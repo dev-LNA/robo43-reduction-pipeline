@@ -182,6 +182,14 @@ def test_delivery_settings_stay_out_of_pipecfg(tmp_path):
     assert _settings(tmp_path, **{"delivery.tag": False}).config_hash() == DEFAULT_PIPECFG
 
 
+def test_production_config_turns_delivery_on_and_keeps_pipecfg():
+    production = Path(__file__).resolve().parents[1] / "config" / "lna-production.toml"
+    settings = load_settings(config_file=production, use_user_config=False, env={})
+    assert settings.delivery.archive_root == Path("/mnt/sto01/processed")
+    assert delivery.delivery_enabled(settings)
+    assert settings.config_hash() == DEFAULT_PIPECFG
+
+
 @pytest.mark.parametrize(
     "cli",
     [

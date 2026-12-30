@@ -44,11 +44,12 @@ Nothing committed, pushed or tagged. robo43 now writes no table.
 
 - `select_raw` drops `suspect` / `corrupted` raw files before `--limit` and logs the count;
   a missing `raw_problem` warns and drops nothing.
-- Calibration pooling: `DbNightScanner` (used by `db run`, where `calib_pool_from_db` is on)
-  leaves suspect and corrupted bias and flat raws out of the pools without reading their
-  headers and logs each one; `cleared` rows are pooled. A missing `raw_problem` excludes
-  nothing; a failed lookup excludes nothing and is logged. Manual `robo43 reduce` with
-  `calib_pool_from_db` off is unchanged and does not consult `raw_problem`.
+- Masters: every master built by `robo43 reduce` leaves out suspect and corrupted bias, dark
+  and flat raws when a database is configured, whether they are inputs, borrowed from another
+  night or pooled, and logs each one; `cleared` rows are used. `raw_problem` is read once per
+  run; `DbNightScanner` still skips the headers of the listed files. A missing `raw_problem`
+  excludes nothing; a failed lookup excludes nothing and is logged; without a database one INFO
+  line says the table was not checked.
 - Removed: `db init`, `db ingest`, `db/models.py`, `db/ingest.py`, `start_run` / `finish_run`,
   `frames_by_path`, `db.schema_reduced`, `--reduced-schema`, `tests/test_db_ingest.py`,
   `tests/test_db_models.py` (URL and extra tests moved to `tests/test_db_session.py`).
@@ -69,8 +70,8 @@ Nothing committed, pushed or tagged. robo43 now writes no table.
 
 - With empty tables nothing was selected, excluded or pinned on the live database; those paths are
   tested on SQLite only. A master rebuild and a queued sequence have not run on real data.
-- Manual `robo43 reduce` with `calib_pool_from_db` off does not consult `raw_problem`: a
-  corrupted bias or flat raw can still be pooled into a master on that path.
+- Masters already made (in `calib/`, copied back by the delivery or from a `flat_master_roots`
+  tree) are reused without a `raw_problem` check of the frames behind them.
 - A master shared with other nights is rebuilt for the request's night only. A bad flat that also
   sits in a `flat_master_roots` tree would be copied from there again.
 - A release made between the read of `processed_pinned` and the rename is not seen.

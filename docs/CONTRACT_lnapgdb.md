@@ -21,7 +21,8 @@ rules of 1.6.1; no column changes); 1.8 adds lnapgdb's requests R3 and R4: a rep
 belongs to a release is moved to `superseded/<uuid>/` instead of deleted, and nothing is deleted
 when `processed_pinned` cannot be read (§6.7; `file_state` `superseded`, `moved_to`, manifest
 `warnings`), `db run --reprocess-queue` processes what `processed_reproc` asks for (§6.12), raw
-files listed in `raw_problem` are not selected (§8) and are left out of calibration masters, and `db init` / `db ingest` are removed, so
+files listed in `raw_problem` are not selected (§8) and are left out of every master `robo43 reduce` builds when a database is
+configured, and `db init` / `db ingest` are removed, so
 robo43 writes no table (no column changes). Decided by the user: robo43 delivers files;
 lnapgdb loads them and is the only writer of processed, calibration and photometry rows. robo43
 only reads: `primary_table` to select frames and the loader's tables of §8. One batch = one delivered night (or run), closed by
@@ -602,6 +603,6 @@ All in the schema of the raw tables; robo43 writes none of them.
 | `primary_table`, instrument table | §2.2 identity, `FILTER`, `INSTMODE`, `raw_path` | frame selection | error |
 | `processed_table` | `raw_id`, `config_hash`, `proc_status`, `is_current` | `--unprocessed` | nothing counts as processed (warning) |
 | `processed_load` | `manifest_uuid`, `status` | `--unprocessed` | every manifest counts as not loaded |
-| `raw_problem` | `raw_path`, `status` | `db list` / `db run` leave out `suspect` and `corrupted` raw files and log how many; masters built during `db run` leave out such bias and flat frames (logged); `cleared` ones are selected and used | nothing is left out (warning) |
+| `raw_problem` | `raw_path`, `status` | `db list` / `db run` leave out `suspect` and `corrupted` raw files and log how many; every master built by `robo43 reduce` (run by `db run` or by hand) leaves out such bias, dark and flat frames when a database is configured (`db.url` or `ROBO43_DB_URL`; table in `db.schema_raw`), logging each one; masters already made are reused unchanged; `cleared` ones are selected and used | nothing is left out (warning; one INFO line when `reduce` has no database configured) |
 | `processed_reproc` | `id`, `kind`, `rawpath`, `raw_id`, `uuid`, `night`, `instrume`, `requested_at`, `status` | `--reprocess-queue` (§6.12) | error |
 | `processed_pinned` | `produuid`, `cat_uuid` | delivery (§6.7) | every replaced file is kept (error in the log) |

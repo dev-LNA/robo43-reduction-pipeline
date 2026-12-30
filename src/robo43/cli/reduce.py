@@ -50,6 +50,7 @@ from robo43.calib.pool import (
     install_master_flat,
     limit_bias_for_gain,
 )
+from robo43.calib.problem import ProblemFrames, load_problem_frames
 from robo43.calib.set import CalibrationSet
 from robo43.cli.common import configure_from_args
 from robo43.cli.registry import Subcommand, register
@@ -596,6 +597,11 @@ def _reduce(args: argparse.Namespace, ledger: _RunLedger) -> int:
 
     logger.info("successfully read %d frame metadata", len(metas))
 
+    # Before anything looks at the calibration frames: a night whose own ones are all
+    # suspect or corrupted must still borrow from another night.
+    problems = load_problem_frames(settings)
+    metas = problems.drop(metas)
+
     # Every requested science frame ends up in proc_status.csv.
     for meta in select_frames(metas, "science"):
         if args.filter and meta.filter not in args.filter:
@@ -616,21 +622,22 @@ def _reduce(args: argparse.Namespace, ledger: _RunLedger) -> int:
 
     statuses = ledger.rows
     groups = _config_groups(metas) if profile.calib.split_by_config else []
-    if not groups:
-        return _reduce_metas(
-            args, settings, profile, metas, calibdir_path, outdir_path,
-            night_dir, current_night, statuses, ledger,
-        )
     return_code = 0
+    if not groups:
+        return_code = _reduce_metas(
+            args, settings, profile, metas, calibdir_path, outdir_path,
+            night_dir, current_night, statuses, ledger, problems,
+        )
     for label, group in groups:
         logger.info("=== camera configuration %s: %d frame(s) ===", label, len(group))
         return_code = max(
             return_code,
             _reduce_metas(
                 args, settings, profile, group, calibdir_path / label, outdir_path,
-                night_dir, current_night, statuses, ledger,
+                night_dir, current_night, statuses, ledger, problems,
             ),
         )
+    problems.log_summary()
     return return_code
 
 
@@ -645,6 +652,7 @@ def _reduce_metas(
     current_night: date | None,
     statuses: list[dict[str, Any]],
     ledger: _RunLedger,
+    problems: ProblemFrames,
 ) -> int:
     """Build the masters for ``metas`` in ``calibdir_path`` and reduce its
     science frames. Status rows are appended to ``statuses`` (``ledger.rows``)
@@ -719,6 +727,7 @@ def _reduce_metas(
                     scanner = make_night_scanner(profile, settings)
             else:
                 scanner = NightScanner(profile, settings)
+            scanner.problem_frames = problems
             try:
                 pool_result = apply_window_pools(
                     metas,
@@ -777,6 +786,7 @@ def _reduce_metas(
                     max_nights=settings.calib.fallback_max_nights_bias,
                     profile=profile,
                     settings=settings,
+                    exclude=problems.excludes,
                 )
                 if result.satisfied:
                     logger.warning(
@@ -808,6 +818,7 @@ def _reduce_metas(
                     max_nights=settings.calib.fallback_max_nights_bias,
                     profile=profile,
                     settings=settings,
+                    exclude=problems.excludes,
                 )
                 if result.satisfied:
                     logger.warning(
@@ -872,6 +883,7 @@ def _reduce_metas(
                     fallback_max_nights=settings.calib.fallback_max_nights_flat,
                     profile=profile,
                     settings=settings,
+                    exclude=problems.excludes,
                 )
 
                 local_paths = {m.path for m in filter_local_metas}
@@ -947,6 +959,7 @@ def _reduce_metas(
                     profile=profile,
                     settings=settings,
                     filter_name=missing_filter,
+                    exclude=problems.excludes,
                 )
                 if result.satisfied:
                     logger.warning(

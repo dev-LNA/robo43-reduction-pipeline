@@ -28,7 +28,7 @@ from __future__ import annotations
 import logging
 import re
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -152,6 +152,7 @@ def collect_fallback_frames(
     settings: Settings,
     filter_name: str | None = None,
     skip_within_days: int = 0,
+    exclude: Callable[[Path], bool] | None = None,
 ) -> FallbackResult:
     """Search strictly earlier sibling nights for ``min_count`` frames of
     ``frame_type`` matching ``target_config``.
@@ -159,6 +160,9 @@ def collect_fallback_frames(
     ``skip_within_days`` (default 0: search every earlier night) leaves out
     the nights that many days back or closer -- used by
     :mod:`robo43.calib.pool` to search only beyond its window.
+
+    A matching frame for which ``exclude(path)`` is True is left out and does
+    not count towards ``min_count``.
 
     ``filter_name`` must be given (and is matched exactly) for
     ``frame_type == "flat"``; it is ignored for ``"bias"`` and ``"dark"``,
@@ -198,6 +202,8 @@ def collect_fallback_frames(
             if frame_type == "flat" and meta.filter != filter_name:
                 continue
             if camera_config_key(meta) != target_config:
+                continue
+            if exclude is not None and exclude(meta.path):
                 continue
             night_matches.append(meta)
 
@@ -257,6 +263,7 @@ def pool_flat_frames(
     fallback_max_nights: int,
     profile: InstrumentProfile,
     settings: Settings,
+    exclude: Callable[[Path], bool] | None = None,
 ) -> FlatPoolResult:
     """Pool one filter's flat frames: this night's own plus earlier nights.
 
@@ -302,6 +309,8 @@ def pool_flat_frames(
             if meta.filter != filter_name:
                 continue
             if camera_config_key(meta) != target_config:
+                continue
+            if exclude is not None and exclude(meta.path):
                 continue
             matches.append(meta)
         return matches

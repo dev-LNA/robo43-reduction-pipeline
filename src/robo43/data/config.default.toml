@@ -258,7 +258,7 @@ loader_command = ""
 # the stages work in <staging_root>/<instrument>/<night> and `db run` / `robo43 deliver` move
 # the finished night to <archive_root>/<instrument>/<night>. Unset: nothing is moved.
 staging_root = "/ssdsto1/data/tmp/robo43-staging"
-# archive_root = "/path/to/permanent/storage"
+# archive_root = "/path/to/permanent/storage"   (production: config/lna-production.toml)
 # Tag the delivering commit deliver/<sha> and push the tag to origin.
 tag = true
 # Copy the masters of the night's last delivery back into staging before a re-run; false

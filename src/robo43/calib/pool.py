@@ -81,6 +81,7 @@ from robo43.io.headers import read_meta
 from robo43.products.versioning import new_uuid
 
 if TYPE_CHECKING:
+    from robo43.calib.problem import ProblemFrames
     from robo43.config import Settings
     from robo43.instruments.profile import InstrumentProfile
     from robo43.io.meta import FrameMeta
@@ -239,6 +240,8 @@ class NightScanner:
         self.scanned: list[Path] = []
         #: FITS headers read from disk (for tests and the log).
         self.headers_read: int = 0
+        #: Set by the caller: suspect or corrupted raw files, never pooled.
+        self.problem_frames: ProblemFrames | None = None
 
     def calib_frames(self, night_path: Path) -> tuple[FrameMeta, ...]:
         key = night_path.resolve()
@@ -274,9 +277,13 @@ class NightScanner:
         except Exception as exc:
             logger.debug("calib pool scan: failed to read header for %s: %s", path, exc)
             return None
-        if meta.frame_type in ("bias", "flat") and meta.is_valid:
+        if meta.frame_type in ("bias", "flat") and meta.is_valid and not self.excludes(path):
             return meta
         return None
+
+    def excludes(self, path: Path) -> bool:
+        """True when the calibration frame ``path`` is a suspect or corrupted raw file."""
+        return self.problem_frames is not None and self.problem_frames.excludes(path)
 
     def close(self) -> None:
         """Release resources; the disk scanner holds none."""
@@ -477,6 +484,7 @@ def pool_bias_frames(
             max_nights=settings.calib.fallback_max_nights_bias,
             profile=profile, settings=settings,
             skip_within_days=window_nights,
+            exclude=scanner.excludes,
         )
         if result.satisfied:
             pooled = [m for m in result.metas if m.is_valid]

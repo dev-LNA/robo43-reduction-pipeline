@@ -94,10 +94,17 @@ class DbNightScanner(NightScanner):
             literal, resolved = str(path), str(path.resolve())
             if literal in problems or resolved in problems:
                 excluded += 1
-                logger.warning(
-                    "calibration pool: %s skipped: raw file suspect or corrupted (raw_problem)",
-                    path,
-                )
+                # The run's shared set logs and counts each calibration file once.
+                label = labels.get(literal, labels.get(resolved))
+                if self.problem_frames is None or (
+                    (label is None or label.strip().upper() not in self._skip)
+                    and self.problem_frames.add(path)
+                ):
+                    logger.warning(
+                        "calibration pool: %s skipped: raw file suspect or corrupted "
+                        "(raw_problem)",
+                        path,
+                    )
                 continue
             if literal in labels:
                 label = labels[literal]
@@ -126,7 +133,12 @@ class DbNightScanner(NightScanner):
         return result
 
     def _problem_paths(self) -> set[str]:
-        """``raw_path`` of the raw files lnapgdb marks suspect or corrupted; loaded once."""
+        """``raw_path`` of the raw files lnapgdb marks suspect or corrupted; loaded once.
+
+        The run's set (``problem_frames``) is used when the caller gave one: no second query.
+        """
+        if self.problem_frames is not None:
+            return set(self.problem_frames.raw_paths)
         if self._db_failed:
             return set()
         if self._problems is None:

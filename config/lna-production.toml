@@ -1,0 +1,12 @@
+# Production deliveries at LNA: pass with `robo43 --config config/lna-production.toml db run ...`
+# (the db-run jobs). Manual runs without it keep delivery off, so they never touch the archive.
+# Not part of PIPECFG.
+#
+# Do not put this in ~/.config/robo43/config.toml: the pinned relphot worktree rejects the
+# unknown [delivery] section there.
+
+[delivery]
+# Delivered nights go to <archive_root>/<instrument>/<night>, e.g. /mnt/sto01/processed/t80s/20250610.
+# Never /mnt/sto01 itself: /mnt/sto01/<instrument> holds raw data (e.g. /mnt/sto01/robo43).
+# 2026-12-30: /mnt/sto01 for now; to move to larger storage later, change this line.
+archive_root = "/mnt/sto01/processed"
