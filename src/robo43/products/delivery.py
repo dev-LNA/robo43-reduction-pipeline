@@ -3,10 +3,11 @@
 With ``delivery.archive_root`` set, the stages work in ``<staging_root>/<instrument>/<night>``
 and :func:`deliver_night` moves the finished night to ``<archive_root>/<instrument>/<night>``:
 ``_proc.fits`` fz-compressed, everything else uncompressed, every file read back and verified
-before its staging copy is deleted.  A replaced version that belongs to a release
-(``processed_pinned``, read from lnapgdb's database) is moved to ``<night>/superseded/<uuid>/``
-instead of being deleted, and so is every replaced version when that view cannot be read.  The
-settings and the instrument profile used are kept under
+before its staging copy is deleted.  Each delivered product gets two PNG stamps beside it
+(:mod:`robo43.products.stamps`), which share its fate when it is replaced.  A replaced version
+that belongs to a release (``processed_pinned``, read from lnapgdb's database) is moved to
+``<night>/superseded/<uuid>/`` instead of being deleted, and so is every replaced version when
+that view cannot be read.  The settings and the instrument profile used are kept under
 ``<archive_root>/configs`` and ``<archive_root>/profiles`` and are never deleted.  Only
 committed code that is on ``origin`` delivers, and the delivered version is tagged; the tag is
 written into the delivered products, catalogues and sequences as ``PIPETAG``.
@@ -14,6 +15,7 @@ written into the delivered products, catalogues and sequences as ``PIPETAG``.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import logging
@@ -49,6 +51,7 @@ from robo43.products.manifest import (
     archive_manifest,
     write_manifest,
 )
+from robo43.products.stamps import stamp_paths, stamp_uuid, write_stamps
 from robo43.products.versioning import SUPERSEDED_DIR, new_uuid
 from robo43.provenance import sha256_file
 
@@ -697,6 +700,71 @@ def _doomed(
     return found
 
 
+def _old_stamp_sha(
+    path: Path, name: str, uid: str, previous: Sequence[Mapping[str, Any]]
+) -> str | None:
+    """sha256 of the stamp ``name`` of the product version ``uid``; None when it had none."""
+    if path.is_file() and stamp_uuid(path) in (uid, None):
+        return sha256_file(path)
+    for manifest in previous:
+        for frame in manifest["frames"]:
+            entry, stamps = frame["product"], frame.get("stamps")
+            if entry and entry["uuid"] == uid and stamps:
+                return stamps[name]["sha256"]
+    return None
+
+
+def _stamp_uuid_at(path: Path, previous: Sequence[Mapping[str, Any]]) -> str | None:
+    """``PRODUUID`` of the archived stamp; for a damaged one, as the last manifest had it."""
+    uid = stamp_uuid(path)
+    if uid is not None:
+        return uid
+    for manifest in previous:
+        for frame in manifest["frames"]:
+            stamps = frame.get("stamps") or {}
+            if any(isinstance(e, dict) and e["path"] == str(path) for e in stamps.values()):
+                return frame["product"]["uuid"]
+    return None
+
+
+def _doomed_stamps(
+    items: Sequence[_Item], previous: Sequence[Mapping[str, Any]]
+) -> list[tuple[Path, str | None]]:
+    """``(path, product uuid)`` of the archived stamps of other versions of these products."""
+    found = []
+    for item in items:
+        if item.kind != "product":
+            continue
+        for path in stamp_paths(item.final).values():
+            if path.is_file():
+                uid = _stamp_uuid_at(path, previous)
+                if uid is None or uid != item.uuid:
+                    found.append((path, uid))
+    return found
+
+
+def _make_stamps(
+    product: Path, settings: Settings
+) -> tuple[dict[str, Any] | None, str | None]:
+    """The stamps of the delivered ``product`` as ``(manifest record, warning)``.
+
+    Whatever is under the stamp names goes first (what must survive is already kept), so that
+    none of another version stays beside the product.  A failure never fails the delivery.
+    """
+    paths = stamp_paths(product).values()
+    try:
+        for path in paths:
+            path.unlink(missing_ok=True)
+        return (write_stamps(product) if settings.delivery.stamps else None), None
+    except Exception as exc:  # a quick view only: the product is delivered without it
+        for path in paths:
+            with contextlib.suppress(OSError):
+                path.unlink(missing_ok=True)
+        warning = f"no stamps for {product.name}: {type(exc).__name__}: {exc}"
+        logger.warning("%s", warning)
+        return None, warning
+
+
 def _keep(path: Path, kept: Path) -> None:
     """Give ``path`` a verified second name (else a copy) before it is replaced or removed."""
     digest = sha256_file(path)
@@ -997,6 +1065,10 @@ def deliver_night(
         if replaced:
             sha_was = _old_sha(final, replaced, "PRODUUID", previous)
             superseded.append(_superseded(replaced, final, "product", item.uuid, sha_was))
+            for name, path in stamp_paths(final).items():
+                sha_was = _old_stamp_sha(path, name, replaced, previous)
+                if sha_was:
+                    superseded.append(_superseded(replaced, path, "stamp", item.uuid, sha_was))
         items.append(item)
         if catalog is not None:
             items.append(catalog)
@@ -1138,9 +1210,8 @@ def deliver_night(
             else:
                 _copy_tables(item.source, item.partial, item.cards, paths)
                 _verify_tables(item.source, item.partial)
-        warnings = _keep_released(
-            settings, target, _doomed(pending, obsolete, previous), [manifest, *previous]
-        )
+        doomed = _doomed(pending, obsolete, previous) + _doomed_stamps(items, previous)
+        warnings = _keep_released(settings, target, doomed, [manifest, *previous])
         for item in pending:
             if item.partial.is_file():
                 item.partial.replace(item.final)
@@ -1162,6 +1233,9 @@ def deliver_night(
     for frame, item, catalog, sha in frame_items:
         entry = frame["product"]
         describe(entry, item)
+        frame["stamps"], warning = _make_stamps(item.final, settings)
+        if warning:
+            warnings.append(warning)
         entry.update(
             supersedes=item.cards["PRODSUPR"],
             profile=str(root / "profiles" / f"{sha}.toml"),

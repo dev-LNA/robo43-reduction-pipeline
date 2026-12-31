@@ -325,6 +325,7 @@ def _frame_entry(
         },
         "current_product_uuid": current,
         "catalog": catalog,
+        "stamps": None,  # made by the delivery step, from the delivered product
         "masters": {
             kind: _card(header, f"{kind.upper()}UUID")
             for kind in ("bias", "dark", "flat", "mask")

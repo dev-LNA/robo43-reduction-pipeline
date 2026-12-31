@@ -26,8 +26,9 @@ configured, and `db init` / `db ingest` are removed, so
 robo43 writes no table (no column changes); 1.9 names the code behind every product: cards
 `PIPENAME`, `PIPEMODE` and `PIPETAG`, `PIPEVER` from the release tags instead of the package
 version, the same in the manifest (frame `metrics`, and new `metrics` on sequence and master
-entries), and the request for a pipeline-version table (§4.0, §8a; no column changes). Decided by
-the user: robo43 delivers files;
+entries), the request for a pipeline-version table (§4.0, §8a), and two PNG quick-view stamps of
+every delivered product (§1.1; manifest `stamps`, `superseded` kind `stamp`; no column changes).
+Decided by the user: robo43 delivers files;
 lnapgdb loads them and is the only writer of processed, calibration and photometry rows. robo43
 only reads: `primary_table` to select frames and the loader's tables of §8. One batch = one delivered night (or run), closed by
 its manifest; robo43 calls lnapgdb's loader (working name `load-processed <manifest>`) once,
@@ -50,10 +51,12 @@ robo43's configuration):
         manifest.json               # written last, atomic rename; the batch is complete when it exists
         manifests/<manifest_uuid>.json  # every earlier manifest of the night, kept when a new run replaces manifest.json
         <raw stem>_proc.fits.fz     # one processed product per raw frame (MEF, fz-compressed)
+        <raw stem>_proc_thumb.png   # quick-view stamp of the product, longest side <= 256 px (§1.1)
+        <raw stem>_proc_preview.png # the same, <= 1024 px
         <raw stem>_cat.fits         # per-frame source catalogue (astrometry-solved frames only)
         calib/[cfg_<key>/]<name>.<sha8>.fits.fz  # masters and cold-pixel maps, lossless fz; never rewritten
         polarimetry/<object>_<filter>_<first raw stem>_pol.fits      # per-sequence polarimetry (§5b)
-        superseded/<uuid>/<name>    # replaced versions that are kept (released ones, §6.7)
+        superseded/<uuid>/<name>    # replaced versions that are kept (released ones, §6.7), with their stamps
 ```
 
 `<instrument>` is the instrument profile name (`t80s`, `robo43`, `cam1`). The stages work in
@@ -80,6 +83,37 @@ Without `delivery.archive_root` robo43 writes a night under `<outroot>/<YYYYMMDD
 in place, as before 1.7. Such a manifest has no `frozen` key and is not a delivery under this
 contract.
 
+### 1.1 PNG stamps
+
+For a quick view on the LNA website and portal, every delivered `_proc.fits.fz` (imaging and
+polarimetry frames alike) has two PNG stamps beside it, `<raw stem>_proc_thumb.png` (longest side
+<= 256 px) and `<raw stem>_proc_preview.png` (<= 1024 px). Masters, catalogues, polarimetry
+sequences and raw frames have none.
+
+* Made at delivery from the delivered `.fits.fz`, so they show the archived pixels. Image only:
+  8-bit greyscale, no axes, text or colour bar.
+* Downsampled by the mean of integer blocks (factor = longest side / size, rounded up; the last
+  block of a row or column may be partial). A smaller frame is not enlarged. Non-finite pixels and
+  pixels with DQ `NO_DATA` or `BAD_COLUMN` are left out of the mean; a block with none left is
+  shown at the sky level.
+* Stretch, per stamp: `sky` and `sigma` are the 3-sigma-clipped median and standard deviation of
+  the downsampled image; black = `sky - 1 sigma`, white = the 99.8th percentile but at least
+  `sky + 20 sigma`, asinh with softening `2 sigma`.
+* Orientation `north-up` (north up, east left) when `ASTRSOLV` is true, reached only by flips and
+  90-degree turns (the nearest of the eight; no resampling); else `native`, the stored array with
+  its first row at the bottom, as FITS viewers show it.
+* PNG `tEXt` chunks: `PRODUUID`, `PIPENAME`, `PIPEVER`, `PIPEGIT`, `PIPETAG` (the product's cards,
+  each when present), `STRETCH`, `ORIENTATION`. No time stamps: equal input gives equal bytes.
+* Like the product they are written once and final, and they share its fate when it is replaced:
+  deleted, or moved to `superseded/<uuid>/` when it is released (§6.7).
+* A stamp that cannot be made does not hold the delivery back: the frame's `stamps` is null and
+  the manifest has a `warnings` entry. `delivery.stamps = false` switches stamps off (not part of
+  `PIPECFG`).
+
+**For lnapgdb:** the stamps of a product belong with its `processed_table` row (the frame entry's
+`stamps`, replaced with the product). A bad stamp is only an issue to report to robo43, never a
+reprocessing request.
+
 ## 2. manifest.json (schema `robo43-manifest/1`)
 
 ```json
@@ -104,7 +138,7 @@ contract.
   "masters": [ { …master entry, §2.1… } ],
   "frames":  [ { …frame entry, §2.2… } ],
   "sequences": [ { …polarimetry sequence entry, §2.3… } ],
-  "superseded": [ {"uuid": "…", "kind": "product|catalog|sequence|master", "path": "…/<file>",
+  "superseded": [ {"uuid": "…", "kind": "product|catalog|sequence|master|stamp", "path": "…/<file>",
                    "sha256": "…", "superseded_by": "uuid", "file_state": "deleted|kept|superseded",
                    "moved_to": "…/superseded/<uuid>/<file>"} ],
   "refused": [ {"rawfile": "…", "rawpath": "…", "current_product_uuid": "uuid",
@@ -119,13 +153,15 @@ when tagging was switched off or the delivery is not frozen). `superseded` lists
 this delivery replaces**: `uuid` (its `PRODUUID`, or `CATUUID` for a catalogue), `path` and
 `sha256` (where its file was in the archive and what it held; the path usually holds the successor
 now), `superseded_by` (the `uuid` that replaces it; null for a catalogue that has no successor) and
-`file_state`: `deleted` or `superseded` for products, catalogues and polarimetry products; `kept`
+`file_state`: `deleted` or `superseded` for products, their stamps (§1.1; one entry per file, with
+the product's `uuid` and `superseded_by`), catalogues and polarimetry products; `kept`
 for a master, whose file stays because other products name it (listed when another version takes its
 place, e.g. after `delivery.reuse_masters = false`). `superseded` means the old file was moved, not
 deleted (§6.7): `path` is still where it was, the added key `moved_to` is where it is now, and
 `sha256` describes it there; no other state has `moved_to`. A loader should not assume these three
 states are the only ones. `warnings` is absent unless the delivery has something to report about the
-archive itself (the releases could not be read, or a replaced file had no readable uuid).
+archive itself (the releases could not be read, a replaced file had no readable uuid, or a
+product's stamps could not be made).
 `refused` lists new
 versions this delivery held back (§6.7); those frames are not in `frames`, their delivered files are
 untouched and the loader changes nothing for them (a refused polarimetry sequence has `sequence`,
@@ -172,6 +208,9 @@ uuid|null, "config": path, "profile": path} or null,
 `product.uuid` only when this attempt failed and an older delivered product stays current; null
 when there is none),
 `catalog`: {"path", "uuid", "sha256", "n_sources"} or null,
+`stamps`: {"thumb": {"path", "sha256", "width", "height"}, "preview": {…}, "stretch": str,
+"orientation": "north-up"|"native"} or null (§1.1; null when this run delivered no product for the
+frame, or its stamps are switched off or could not be made; always null outside a delivery),
 `masters`: {"bias": uuid|null, "dark": …, "flat": …, "mask": …},
 `metrics`: the product's header metrics listed in §4 (flat key → value; null when absent),
 including `PIPENAME`, `PIPEMODE`, `PIPEVER`, `PIPEGIT`, `PIPETAG`. `metrics.PIPEMODE` is the
@@ -556,7 +595,8 @@ A failed attempt never replaces a product whose `STATUS` is `OK` (§1, §2.3).
    against the working file when it is made). Each file is written beside its final name and read
    back (checksums; decompressed pixels within the quantisation step, integers and tables equal)
    before any is renamed into place; the staging copies are deleted after the manifest is written.
-   The manifest's paths and `sha256` are those of the archive files.
+   The manifest's paths and `sha256` are those of the archive files. The stamps (§1.1) are then
+   made from the delivered products, before the manifest is written.
 7. **Re-runs after delivery start from the raw frame** in staging; a delivered file is never
    decompressed and modified. The new product has a new `PRODUUID` and `PRODSUPR` = the replaced
    one. Once the new version is delivered and verified the old file is DELETED, unless it belongs
@@ -570,7 +610,8 @@ A failed attempt never replaces a product whose `STATUS` is `OK` (§1, §2.3).
    the delivery logs an error and says so in the manifest's `warnings`. A file whose uuid cannot
    be told is moved too (to `superseded/unknown-<sha256, 16 digits>/`). Nothing under
    `superseded/` is ever deleted or overwritten by robo43. The manifest lists each replaced
-   version under `superseded` (§2). **A new
+   version under `superseded` (§2). The stamps of a
+   replaced product are deleted or moved with it, under the same rules (`kind` `stamp`). **A new
    version that lost something the delivered one has is refused**: its catalogue, its zero point
    (`ZP` with `ZPMETH` not `none`) or its astrometric solution (`ASTRSOLV`). The delivered files
    stay, the new ones stay in staging with their masters, the rest of the night is delivered, the
@@ -606,7 +647,7 @@ A failed attempt never replaces a product whose `STATUS` is `OK` (§1, §2.3).
    `PIPEGIT`, `PIPECFG` and the paths of its configuration and profile snapshots (`config`,
    `profile`, and `polarimetry_config` for sequences; a catalogue's are its frame product's),
    together with `path` and `sha256`. These are what allow a superseded product to be made again
-   after its file is deleted.
+   after its file is deleted. With the `processed_table` row also the frame's `stamps` (§1.1).
 12. **Reprocess queue.** `db run --reprocess-queue` selects the `pending` rows of
    `processed_reproc` of the run's schema and `--instrume`, and processes what they need from raw
    (`reduce` must be in `--stages`; `--clobber` is implied; a version that lost calibration is

@@ -17,6 +17,8 @@ dependencies = [
     "scipy>=1.14",
     "pandas>=2.2",
     "matplotlib>=3.9",
+    # PNG stamps of delivered products (also a matplotlib dependency).
+    "pillow>=10",
     # _bound_kron_radius (photometry/catalog.py) uses the private SourceCatalog._measured_kron_radius
     "photutils>=2.3,<2.4",
     # Required at runtime by photutils.segmentation.deblend_sources' watershed

@@ -13,6 +13,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 from astropy.io import fits
+from PIL import Image
 
 import robo43.products.delivery as delivery
 from robo43.calib.master import MasterFrame
@@ -178,8 +179,12 @@ def test_delivery_settings_stay_out_of_pipecfg(tmp_path):
     default = load_settings(use_user_config=False, env={})
     assert default.delivery.archive_root is None and default.delivery.tag
     assert str(default.delivery.staging_root) == "/ssdsto1/data/tmp/robo43-staging"
-    assert default.config_hash() == DEFAULT_PIPECFG
+    assert default.config_hash() == DEFAULT_PIPECFG and default.delivery.stamps
     assert _settings(tmp_path, **{"delivery.tag": False}).config_hash() == DEFAULT_PIPECFG
+    off = _settings(tmp_path, **{"delivery.stamps": False})
+    assert off.config_hash() == DEFAULT_PIPECFG
+    assert off.polarimetry_config_hash() == default.polarimetry_config_hash()
+    assert default.polarimetry_config_hash() == "e6f634e3d201a27c"
 
 
 def test_production_config_turns_delivery_on_and_keeps_pipecfg():
@@ -349,7 +354,7 @@ def test_rerun_replaces_and_deletes_the_delivered_files(tmp_path):
     assert fits.getheader(product["path"], "SCI")["PRODSUPR"] == old["uuid"]
     # Every replaced version is listed with what it was and what became of its file.
     old_cat = first["frames"][0]["catalog"]
-    assert [s for s in second["superseded"] if s["kind"] != "master"] == [
+    assert [s for s in second["superseded"] if s["kind"] not in ("master", "stamp")] == [
         {"uuid": entry["uuid"], "kind": kind, "path": entry["path"], "sha256": entry["sha256"],
          "superseded_by": new, "file_state": "deleted"}
         for kind, entry, new in (("product", old, "prod-new"), ("catalog", old_cat, "cat-new"))
@@ -587,11 +592,14 @@ def test_interrupted_delivery_can_be_repeated(tmp_path, monkeypatch):
     assert manifest["frames"][0]["product"]["supersedes"] == old_uuid
     # The old files were already renamed over: their sha256 come from the earlier manifest.
     was = old["frames"][0]
-    listed = [s for s in manifest["superseded"] if s["kind"] != "master"]
+    listed = [s for s in manifest["superseded"] if s["kind"] not in ("master", "stamp")]
     assert [(s["uuid"], s["sha256"]) for s in listed] == [
         (entry["uuid"], entry["sha256"]) for entry in (was["product"], was["catalog"])
     ]
     assert listed[0]["uuid"] == old_uuid
+    assert [(s["uuid"], s["sha256"]) for s in _stamps_replaced(manifest)] == [
+        (old_uuid, was["stamps"][name]["sha256"]) for name in ("thumb", "preview")
+    ]
 
 
 @pytest.mark.usefixtures("frozen", "tags")
@@ -766,7 +774,13 @@ def _first_version(tmp_path, settings) -> dict:
 
 
 def _replaced(manifest: dict) -> dict[str, dict]:
-    return {s["kind"]: s for s in manifest["superseded"] if s["kind"] != "master"}
+    return {
+        s["kind"]: s for s in manifest["superseded"] if s["kind"] not in ("master", "stamp")
+    }
+
+
+def _stamps_replaced(manifest: dict) -> list[dict]:
+    return [s for s in manifest["superseded"] if s["kind"] == "stamp"]
 
 
 @pytest.mark.parametrize(
@@ -990,6 +1004,176 @@ def test_reduce_works_in_staging_and_stamps_the_profile_sha(tmp_path):
     header = fits.getheader(night / "a_proc.fits")
     assert header["INSTPSHA"] == resolve_profile(name="generic").sha256
     assert (night / "proc_status.csv").is_file() and not (tmp_path / "archive").exists()
+
+
+# --------------------------------------------------------------------------- stamps
+
+
+def _assert_stamps(archive: Path, frame: dict, stem: str = "a") -> None:
+    """Both stamps of ``frame`` are beside its product and as the manifest says."""
+    record = frame["stamps"]
+    assert set(record) == {"thumb", "preview", "stretch", "orientation"}
+    for name in ("thumb", "preview"):
+        entry = record[name]
+        assert entry["path"] == str(archive / f"{stem}_proc_{name}.png")
+        assert entry["sha256"] == sha256_file(entry["path"])
+        with Image.open(entry["path"]) as image:
+            assert image.size == (entry["width"], entry["height"]) == (96, 80)
+            assert image.text["PRODUUID"] == frame["product"]["uuid"]
+
+
+@pytest.mark.usefixtures("frozen", "tags")
+def test_delivery_writes_stamps_beside_each_product(tmp_path):
+    settings = _settings(tmp_path)
+    night = _stage(tmp_path, settings, "a", "b")
+    raw = str(tmp_path / "raw" / NIGHT / "c.fits.fz")
+    rows = [dp.status_row(str(tmp_path / "raw" / NIGHT / f"{s}.fits.fz"), night / f"{s}_proc.fits")
+            for s in "ab"]
+    dp.write_status(night, [*rows, dp.status_row(raw, None, "reduction_error")])
+    build_manifest(night, run_info={"stages": ["reduce", "photometry"]})
+    assert [f["stamps"] for f in _json(night / "manifest.json")["frames"]] == [None] * 3
+
+    manifest = _json(deliver_night(night, settings))
+    archive = _archive(settings)
+    assert "warnings" not in manifest
+    *delivered, failed = manifest["frames"]
+    assert failed["product"] is None and failed["stamps"] is None
+    for stem, frame in zip("ab", delivered, strict=True):
+        _assert_stamps(archive, frame, stem)
+        assert frame["stamps"]["orientation"] == "north-up"
+        with Image.open(frame["stamps"]["thumb"]["path"]) as image:
+            assert image.text["PIPETAG"] == manifest["delivery"]["tag"]
+    assert len(list(archive.glob("*.png"))) == 4 and not list(archive.rglob("*.partial"))
+    # Masters and catalogues have none.
+    assert not list((archive / "calib").glob("*.png"))
+
+
+def test_stamps_can_be_switched_off(tmp_path):
+    settings = _settings(tmp_path, **{"delivery.stamps": False})
+    night = _stage(tmp_path, settings, "a")
+    manifest = _json(deliver_night(night, settings, allow_unfrozen=True))
+    assert manifest["frames"][0]["stamps"] is None and "warnings" not in manifest
+    assert not list(_archive(settings).rglob("*.png"))
+
+
+@pytest.mark.parametrize("failing", ["render", "second file"])
+def test_a_stamp_failure_does_not_stop_the_delivery(tmp_path, monkeypatch, caplog, failing):
+    settings = _settings(tmp_path)
+    night = _stage(tmp_path, settings, "a")
+    if failing == "render":
+        def broken(_product):
+            raise MemoryError("too large")
+
+        monkeypatch.setattr(delivery, "write_stamps", broken)
+    else:
+        save = Image.Image.save
+
+        def full(self, path, **kwargs):
+            if "preview" in str(path):
+                raise OSError("disk full")
+            save(self, path, **kwargs)
+
+        monkeypatch.setattr(Image.Image, "save", full)
+    manifest = _json(deliver_night(night, settings, allow_unfrozen=True))
+    frame = manifest["frames"][0]
+    assert frame["stamps"] is None and Path(frame["product"]["path"]).is_file()
+    (warning,) = manifest["warnings"]
+    assert warning.startswith("no stamps for a_proc.fits.fz: ")
+    assert "no stamps for a_proc.fits.fz" in caplog.text
+    archive = _archive(settings)
+    assert not list(archive.rglob("*.png")) and not list(archive.rglob("*.partial"))
+    assert not list(night.glob("*_proc.fits"))  # delivered, staging cleaned
+
+
+@pytest.mark.parametrize("released", [True, False])
+def test_stamps_of_a_replaced_product_go_with_it(tmp_path, pins, released):
+    settings = _settings(tmp_path)
+    first = _first_version(tmp_path, settings)
+    uid = first["product"]["uuid"]
+    if released:
+        stub.pin(pins, uid)
+    night = _second_version(tmp_path, settings)
+    manifest = _json(deliver_night(night, settings, allow_unfrozen=True))
+    archive = _archive(settings)
+    _assert_stamps(archive, manifest["frames"][0])
+    listed = _stamps_replaced(manifest)
+    assert len(listed) == 2
+    for name, entry in zip(("thumb", "preview"), listed, strict=True):
+        was = first["stamps"][name]
+        kept = archive / "superseded" / uid / Path(was["path"]).name
+        expected = {
+            "uuid": uid, "kind": "stamp", "path": was["path"], "sha256": was["sha256"],
+            "superseded_by": "prod-new", "file_state": "deleted",
+        }
+        if released:
+            expected.update(file_state="superseded", moved_to=str(kept))
+            assert sha256_file(kept) == was["sha256"]
+        else:
+            assert not kept.exists()
+        assert entry == expected
+
+
+@pytest.mark.parametrize("how", ["switched off", "failure"])
+def test_old_stamps_do_not_stay_beside_a_new_product(tmp_path, pins, monkeypatch, how):
+    settings = _settings(tmp_path)
+    first = _first_version(tmp_path, settings)
+    stub.pin(pins, first["product"]["uuid"])
+    night = _second_version(tmp_path, settings)
+    if how == "switched off":
+        settings = _settings(tmp_path, **{"delivery.stamps": False})
+    else:
+        def broken(_product):
+            raise ValueError("no")
+
+        monkeypatch.setattr(delivery, "write_stamps", broken)
+    manifest = _json(deliver_night(night, settings, allow_unfrozen=True))
+    assert manifest["frames"][0]["stamps"] is None
+    assert not list(_archive(settings).glob("*.png"))
+    for entry in _stamps_replaced(manifest):
+        assert entry["file_state"] == "superseded"
+        assert sha256_file(entry["moved_to"]) == entry["sha256"]
+    assert len(_stamps_replaced(manifest)) == 2
+
+
+def test_a_damaged_released_stamp_is_kept_with_its_product(tmp_path, pins):
+    settings = _settings(tmp_path)
+    first = _first_version(tmp_path, settings)
+    uid = first["product"]["uuid"]
+    stub.pin(pins, uid)
+    thumb = Path(first["stamps"]["thumb"]["path"])
+    thumb.write_bytes(b"damaged")
+    night = _second_version(tmp_path, settings)
+    manifest = _json(deliver_night(night, settings, allow_unfrozen=True))
+    entry = _stamps_replaced(manifest)[0]
+    kept = _archive(settings) / "superseded" / uid / thumb.name
+    assert (entry["file_state"], entry["moved_to"]) == ("superseded", str(kept))
+    assert kept.read_bytes() == b"damaged"
+    assert "warnings" not in manifest
+
+
+def test_released_stamps_survive_an_interrupted_delivery(tmp_path, pins, monkeypatch):
+    settings = _settings(tmp_path)
+    first = _first_version(tmp_path, settings)
+    stub.pin(pins, first["product"]["uuid"])
+    night = _second_version(tmp_path, settings)
+    make = delivery._make_stamps
+
+    def crash(*_args):
+        raise KeyboardInterrupt
+
+    # After the new product has its name, before its stamps replace the old ones.
+    monkeypatch.setattr(delivery, "_make_stamps", crash)
+    with pytest.raises(KeyboardInterrupt):
+        deliver_night(night, settings, allow_unfrozen=True)
+    monkeypatch.setattr(delivery, "_make_stamps", make)
+    manifest = _json(deliver_night(night, settings, allow_unfrozen=True))
+    _assert_stamps(_archive(settings), manifest["frames"][0])
+    listed = _stamps_replaced(manifest)
+    assert [s["sha256"] for s in listed] == [
+        first["stamps"][name]["sha256"] for name in ("thumb", "preview")
+    ]
+    for entry in listed:
+        assert sha256_file(entry["moved_to"]) == entry["sha256"]
 
 
 # --------------------------------------------------------------------------- git and guards

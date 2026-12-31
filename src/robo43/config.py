@@ -560,6 +560,8 @@ class DeliverySettings:
     tag: bool = True
     #: Copy the masters of the night's last delivery back into staging before a re-run.
     reuse_masters: bool = True
+    #: Write two PNG quick-view stamps beside every delivered product.
+    stamps: bool = True
     #: ``PRODUUID`` of masters that are not copied back, so that they are built again
     #: (``db run --reprocess-queue`` sets it).
     rebuild_masters: tuple[str, ...] = ()

@@ -264,6 +264,9 @@ tag = true
 # Copy the masters of the night's last delivery back into staging before a re-run; false
 # builds them again.
 reuse_masters = true
+# Write <raw stem>_proc_thumb.png (<= 256 px) and _preview.png (<= 1024 px) beside every
+# delivered product (contract section 1.1).
+stamps = true
 # PRODUUIDs of masters that are not copied back but built again (set by
 # `db run --reprocess-queue` for the masters lnapgdb asks for).
 rebuild_masters = []
