@@ -8,7 +8,8 @@ before its staging copy is deleted.  A replaced version that belongs to a releas
 instead of being deleted, and so is every replaced version when that view cannot be read.  The
 settings and the instrument profile used are kept under
 ``<archive_root>/configs`` and ``<archive_root>/profiles`` and are never deleted.  Only
-committed code that is on ``origin`` delivers, and the delivered version is tagged.
+committed code that is on ``origin`` delivers, and the delivered version is tagged; the tag is
+written into the delivered products, catalogues and sequences as ``PIPETAG``.
 """
 
 from __future__ import annotations
@@ -44,6 +45,7 @@ from robo43.instruments.profile import resolve_profile
 from robo43.products.manifest import (
     MANIFEST_ARCHIVE,
     MANIFEST_NAME,
+    SEQUENCE_CARDS,
     archive_manifest,
     write_manifest,
 )
@@ -221,7 +223,7 @@ def code_problems(product_shas: Iterable[str | None] = ()) -> list[str]:
     Frozen: no uncommitted change under ``src/`` or in ``pyproject.toml``, the running commit
     is on a branch of ``origin``, and every product was made with that commit.
     """
-    status = _git("status", "--porcelain", "--untracked-files=all", "--", "src", "pyproject.toml")
+    status = _git(*robo43.CODE_STATUS_ARGS)
     head = robo43.git_sha()
     if status.returncode != 0 or head is None:
         return [f"{_repository()} is not a git checkout"]
@@ -1049,6 +1051,7 @@ def deliver_night(
                 sequence.update(
                     uuid=None, path=None, sha256=None, current_uuid=replaced,
                     frames=[], beam_scatter=None, theta0_deg=None,
+                    metrics=dict.fromkeys(SEQUENCE_CARDS),
                 )
                 continue
         if _value(header, "POLCFG") != polcfg:
@@ -1110,7 +1113,11 @@ def deliver_night(
         _write_once(pol_path, polarimetry_snapshot(settings).encode())
     for sha, data in profiles.files.items():
         _write_once(root / "profiles" / f"{sha}.toml", data)
+    # A failed push raises here, before anything in the archive could claim the tag.
     tag = tag_release(robo43.git_sha()) if frozen and settings.delivery.tag else None
+    for item in items:
+        if item.kind != "master":  # a sealed master is never rewritten
+            item.cards["PIPETAG"] = None if tag is None else (tag, "delivery tag")
 
     # -- write and verify beside the final names, keep what is released, then rename
     pending = [i for i in items if not i.done]
@@ -1147,6 +1154,10 @@ def deliver_night(
     def describe(entry: dict[str, Any], item: _Item) -> None:
         entry.update(path=str(item.final), sha256=digests[item.final])
 
+    def tag_of(item: _Item) -> str | None:
+        # Read back: a file an interrupted delivery left keeps the cards it was written with.
+        return _value(_header(item.final), "PIPETAG")
+
     references = {"config": str(config_path)}
     for frame, item, catalog, sha in frame_items:
         entry = frame["product"]
@@ -1157,10 +1168,12 @@ def deliver_night(
             **references,
         )
         frame["current_product_uuid"] = item.uuid
+        frame["metrics"]["PIPETAG"] = tag_of(item)
         if catalog is not None:
             describe(frame["catalog"], catalog)
     for sequence, item, sha in sequence_items:
         describe(sequence, item)
+        sequence.setdefault("metrics", {}).update(INSTPSHA=sha, PIPETAG=tag_of(item))
         sequence.update(
             profile=str(root / "profiles" / f"{sha}.toml"),
             polarimetry_config=str(pol_path),

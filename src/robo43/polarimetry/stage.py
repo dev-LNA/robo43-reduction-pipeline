@@ -758,7 +758,7 @@ def _write(
     context = next((i for i in inputs if i.unit), inputs[0])
     uid = new_uuid()
     meta = {
-        **{key: value for key, value, _comment in provenance_cards(settings)},
+        **{key: value for key, value, _comment in provenance_cards(settings, "polarimetry")},
         "PRODUUID": uid,
         "PROCSTAT": status,
         "INSTPROF": context.instprof,

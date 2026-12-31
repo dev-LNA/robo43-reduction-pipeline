@@ -246,6 +246,7 @@ def test_input_provenance_and_identity_cards(tmp_path):
     assert (meta["PROCSTAT"], meta["FAILFLAG"], meta["FLUXUNIT"]) == ("ok", 0, "electron")
     assert (meta["INSTPROF"], meta["INSTPVER"], meta["TELESCOP"]) == ("cam1", "1", "BC060")
     assert meta["PIPEDATE"] and meta["PIPECFG"] and meta["POLCFG"] and "PRODSUPR" not in meta
+    assert (meta["PIPENAME"], meta["PIPEMODE"]) == ("robo43", "polarimetry")
     assert "CHECKSUM" in fits.getheader(row["product"])
 
 

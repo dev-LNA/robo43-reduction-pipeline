@@ -526,8 +526,8 @@ def photometry_cards(
 #: Identity and provenance cards mirrored from the product onto the catalogue file.
 _IDENTITY_CARDS: tuple[str, ...] = (
     "RAWFILE", "RAWPATH", "PROCSTAT", "FAILFLAG",
-    "PIPEVER", "PIPEGIT", "PIPECFG", "PIPEDATE", "INSTPROF", "INSTPVER",
-    "INSTPSHA",
+    "PIPENAME", "PIPEMODE", "PIPEVER", "PIPEGIT", "PIPETAG", "PIPECFG", "PIPEDATE",
+    "INSTPROF", "INSTPVER", "INSTPSHA",
     "BIASUUID", "DARKUUID", "FLATUUID", "MASKUUID",
     "BIASSHA", "DARKSHA", "FLATSHA", "MASKSHA",
     "BIASFIL", "DARKFIL", "FLATFIL", "MASKFIL", "CALSUB",
@@ -678,6 +678,8 @@ def build_catalog_file(
         header["PARNUUID"] = (sci_header["PRODUUID"], "parent product PRODUUID")
     for key in _IDENTITY_CARDS:
         _copy_card(sci_header, header, key)
+    # A catalogue is a photometry product, whatever module its parent frame feeds.
+    header["PIPEMODE"] = ("photometry", "pipeline module")
     header["IMNAXIS1"] = (int(image_shape[1]), "image width, px")
     header["IMNAXIS2"] = (int(image_shape[0]), "image height, px")
     for key in _CONTEXT_CARDS:

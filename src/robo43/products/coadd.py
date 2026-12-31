@@ -132,7 +132,7 @@ _WCS_KEY = re.compile(
 )
 _DROP_KEYS = frozenset({"CHECKSUM", "DATASUM", "BSCALE", "BZERO", "BLANK", "EXTNAME"})
 #: Identity cards of one input product; a coadd must not claim them.
-_DROP_KEYS |= {"RAWFILE", "RAWPATH", "PRODUUID", "PRODSUPR", "PROCSTAT", "FAILFLAG"}
+_DROP_KEYS |= {"RAWFILE", "RAWPATH", "PRODUUID", "PRODSUPR", "PROCSTAT", "FAILFLAG", "PIPETAG"}
 _DROP_KEYS |= {f"{p}{s}" for p in ("BIAS", "DARK", "FLAT", "MASK") for s in ("UUID", "SHA")}
 
 
@@ -1023,7 +1023,7 @@ def coadd_frames(
     scale_arcsec = float(np.mean(proj_plane_pixel_scales(wcs_out))) * 3600.0
     ref_name = ordered[0].path.name
     cards: list[tuple[str, Any, str]] = [
-        *provenance_cards(settings),
+        *provenance_cards(settings, "photometry"),
         *coadd_cards(n_combine=n_combine, total_exptime=total_exptime),
         ("ASTRSCL", scale_arcsec, "plate scale of the coadd grid (arcsec/pixel)"),
         ("EXPREF", exposure_ref, "counts per EXPREF s; rate = SCI/EXPREF"),

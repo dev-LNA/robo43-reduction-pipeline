@@ -66,6 +66,7 @@ deprecation shims in the final wave.
 ```python
 __version__: str            # "0.2.0.dev0"
 def git_sha() -> str | None # short SHA of the installed checkout, None if unknown (cached)
+def pipeline_version() -> str # card PIPEVER, from the release tags vX.Y.Z (cached)
 ```
 
 ## `robo43/exceptions.py`
@@ -665,7 +666,7 @@ def calibration_cards(*, bias=None, dark=None, flat=None, mask=None,
                       ) -> list[tuple[str, Any, str]]
 ```
 `calibration_cards` produces the Appendix B.1 block:
-`PIPEVER PIPEGIT PIPECFG PIPEDATE INSTPROF INSTPVER BIASFIL DARKFIL DARKSCL
+`PIPENAME PIPEVER PIPEGIT PIPECFG PIPEDATE INSTPROF INSTPVER BIASFIL DARKFIL DARKSCL
 FLATFIL MASKFIL CRREJ OSCANCOR WCSSOLVD ASTSOLVR ASTRMS1 ASTRMS2 ASTNREF
 ASTEPOCH NCOMBINE TEXPTIME` plus the `KWSRC<n>` provenance records from
 `FrameMeta.provenance_records()`.

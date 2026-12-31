@@ -22,6 +22,7 @@ from robo43.io.fits_io import raw_file_name, write_fits
 from robo43.io.meta import FrameMeta
 from robo43.products.dq import DQ_DTYPE
 from robo43.products.versioning import master_uuid, new_uuid, superseded_root, write_versioned
+from robo43.provenance import identity_cards
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +69,8 @@ class MasterFrame:
         primary.header["BUNIT"] = self.bunit
         for name, value, comment in self.header_cards:
             primary.header[name] = (value, comment)
+        for name, value, comment in identity_cards("calibration"):
+            primary.header.setdefault(name, (value, comment))
         primary.header["PRODUUID"] = (new_uuid(), "uuid4 of this master")
         for line in self.history:
             primary.header.add_history(line)

@@ -269,7 +269,7 @@ def _choose_and_build(
         )
     params = {
         "created": datetime.now(UTC).isoformat(timespec="seconds"),
-        "robo43_version": robo43.__version__,
+        "robo43_version": robo43.pipeline_version(),
         "config_hash": settings.config_hash(),
         "forced_settings": dataclasses.asdict(fs),
         "aperture_radii_arcsec": list(settings.photometry.aperture_radii_arcsec),

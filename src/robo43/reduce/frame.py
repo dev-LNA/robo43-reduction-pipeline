@@ -52,6 +52,7 @@ from robo43.products.mef import ReducedProduct, calibration_cards
 from robo43.products.nominal_wcs import override_nominal_wcs
 from robo43.products.versioning import new_uuid
 from robo43.products.weight import build_weight
+from robo43.provenance import pipeline_mode
 from robo43.reduce.cosmics import apply_to_dq, detect_cosmics
 
 if TYPE_CHECKING:
@@ -755,6 +756,8 @@ def reduce_frame(
         flags |= FailFlag.CALIB_BORROWED
 
     product_header.remove("PRODSUPR", ignore_missing=True)
+    product_header.remove("PIPETAG", ignore_missing=True)  # written by the delivery only
+    product_header["PIPEMODE"] = (pipeline_mode(raw_header), "pipeline module")
     rawfile = raw_file_name(meta.path)
     product_header["RAWFILE"] = (rawfile, "raw file name")
     product_header["RAWPATH"] = (os.path.abspath(meta.path), "")  # noqa: PTH100

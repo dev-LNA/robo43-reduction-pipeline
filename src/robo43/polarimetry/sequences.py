@@ -32,6 +32,7 @@ __all__ = [
     "complete_cycles",
     "group_cam1",
     "group_sparc4",
+    "has_waveplate_position",
     "normalise_object",
     "pol_frame_from_header",
 ]
@@ -197,6 +198,20 @@ def _sparc4_psi(header: Mapping[str, Any], position: int, path: Path) -> float:
         "%s: WPANG %s does not match WPPOS %d; using %.1f deg", path, angle, position + 1, expected
     )
     return expected
+
+
+def has_waveplate_position(header: Mapping[str, Any]) -> bool:
+    """Whether the frame has the usable waveplate position the polarimetry stage needs.
+
+    The same test as :func:`pol_frame_from_header`: Cam1 ``LAMINA`` / ``LAM-POS``, or a SPARC4
+    half/quarter-wave plate (``WPSEL`` ``L2``/``L4``) with ``WPPOS`` 1-16.  ``INSTMODE`` is not
+    used.
+    """
+    if _cam1_position(header, Path("<header>")) is not None:
+        return True
+    plate = _WPSEL.get((_text(header, "WPSEL") or "").upper())
+    wppos = _int(header, "WPPOS")
+    return bool(plate) and wppos is not None and 1 <= wppos <= 16
 
 
 def pol_frame_from_header(

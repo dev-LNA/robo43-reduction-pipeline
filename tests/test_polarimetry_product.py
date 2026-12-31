@@ -34,7 +34,8 @@ def test_round_trip(tmp_path):
     product = read_sequence_product(path)
     meta = product.meta
     assert meta["OBJECT"] == "HD 110984" and meta["POSLIST"].startswith("0,1,2")
-    assert meta["PIPEVER"] == robo43.__version__
+    assert (meta["PIPENAME"], meta["PIPEMODE"]) == ("robo43", "polarimetry")
+    assert meta["PIPEVER"] == robo43.pipeline_version()
     assert meta["STATUS"] == "OK" and meta["FAILFLAG"] == 0
     assert "CHANNEL" not in meta and "THETA0" not in meta
     src = product.sources

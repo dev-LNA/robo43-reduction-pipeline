@@ -61,6 +61,7 @@ from robo43.products.coadd import (
     select_frames,
 )
 from robo43.products.dq import DQ_DTYPE, FATAL_FLAGS
+from robo43.provenance import identity_cards
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -507,7 +508,7 @@ def make_colour(
 
     params: dict[str, Any] = {
         "created": datetime.now(UTC).isoformat(timespec="seconds"),
-        "robo43_version": robo43.__version__,
+        "robo43_version": robo43.pipeline_version(),
         "config_hash": settings.config_hash(),
         "colour_settings": dataclasses.asdict(cs),
         "wcs_from": wcs_from,
@@ -577,7 +578,7 @@ def _header_cards(result: ColourResult) -> list[tuple[str, Any, str]]:
     p = result.params
     cs = p["colour_settings"]
     cards: list[tuple[str, Any, str]] = [
-        ("PIPEVER", p["robo43_version"], "pipeline version"),
+        *identity_cards("photometry"),
         ("PIPECFG", p["config_hash"], "config hash"),
         ("COLSTRCH", cs["stretch"], "stretch multiplier"),
         ("COLQ", cs["q"], "Lupton Q"),

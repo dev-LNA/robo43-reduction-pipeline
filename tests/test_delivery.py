@@ -273,6 +273,13 @@ def test_verification_catches_changed_pixels_and_corruption(tmp_path):
 # --------------------------------------------------------------------------- delivery
 
 
+def _assert_untagged(manifest: dict) -> None:
+    for frame in manifest["frames"]:
+        assert "PIPETAG" not in fits.getheader(frame["product"]["path"], "SCI")
+        assert "PIPETAG" not in fits.getheader(frame["catalog"]["path"])
+        assert frame["metrics"]["PIPETAG"] is None
+
+
 @pytest.mark.usefixtures("frozen")
 def test_delivery_moves_the_night_and_records_it(tmp_path, tags):
     settings = _settings(tmp_path)
@@ -289,6 +296,10 @@ def test_delivery_moves_the_night_and_records_it(tmp_path, tags):
 
     for stem, frame in zip("ab", manifest["frames"], strict=True):
         product, catalog = frame["product"], frame["catalog"]
+        tag = manifest["delivery"]["tag"]
+        assert fits.getheader(product["path"], "SCI")["PIPETAG"] == tag
+        assert fits.getheader(catalog["path"])["PIPETAG"] == tag
+        assert frame["metrics"]["PIPETAG"] == tag
         assert product["path"] == str(archive / f"{stem}_proc.fits.fz")
         assert catalog["path"] == str(archive / f"{stem}_cat.fits")
         assert product["sha256"] == sha256_file(product["path"])
@@ -300,6 +311,7 @@ def test_delivery_moves_the_night_and_records_it(tmp_path, tags):
         assert Path(product["profile"]).read_bytes() == profile.path.read_bytes()
         assert frame["metrics"]["INSTPSHA"] == profile.sha256
     for master in manifest["masters"]:
+        assert "PIPETAG" not in fits.getheader(master["path"], 1)  # sealed, never rewritten
         assert master["path"].startswith(str(archive / "calib"))
         assert master["sha256"] == sha256_file(master["path"])
         assert master["path"].endswith(f".{master['sha256'][:8]}.fits.fz")
@@ -628,6 +640,7 @@ def test_unfrozen_code_is_refused_and_the_override_is_marked(tmp_path, monkeypat
     manifest = _json(deliver_night(night, settings, allow_unfrozen=True))
     assert manifest["frozen"] is False and manifest["delivery"]["tag"] is None
     assert tags.calls == []
+    _assert_untagged(manifest)
 
 
 @pytest.mark.usefixtures("frozen")
@@ -635,6 +648,20 @@ def test_tagging_can_be_switched_off(tmp_path, tags):
     settings = _settings(tmp_path, **{"delivery.tag": False})
     manifest = _json(deliver_night(_stage(tmp_path, settings, "a"), settings))
     assert manifest["frozen"] is True and tags.calls == []
+    _assert_untagged(manifest)
+
+
+@pytest.mark.usefixtures("frozen")
+def test_a_failed_tag_push_delivers_nothing(tmp_path, monkeypatch):
+    monkeypatch.setattr(delivery.robo43, "git_sha", lambda: "abc1234")
+    monkeypatch.setattr(delivery, "_git", _Git(push=(1, "")))
+    settings = _settings(tmp_path)
+    night = _stage(tmp_path, settings, "a")
+    with pytest.raises(DeliveryError, match="git push"):
+        deliver_night(night, settings)
+    assert not _archive(settings).exists()
+    assert (night / "a_proc.fits").is_file()
+    assert "PIPETAG" not in fits.getheader(night / "a_proc.fits")
 
 
 @pytest.mark.usefixtures("frozen", "tags")
@@ -693,7 +720,13 @@ def test_sequence_product_points_at_the_delivered_inputs(tmp_path):
     assert sequence["sha256"] == sha256_file(sequence["path"])
     assert Path(sequence["polarimetry_config"]).is_file()
     assert verify_checksums(Path(sequence["path"])) == 5
+    metrics = sequence["metrics"]
+    tag = f"deliver/{delivery.robo43.git_sha()}"
+    assert metrics["PIPETAG"] == manifest["delivery"]["tag"] == tag
+    assert (metrics["PIPENAME"], metrics["PIPEMODE"]) == ("robo43", "polarimetry")
+    assert metrics["INSTPSHA"] == resolve_profile(name="t80s").sha256
     with fits.open(sequence["path"]) as hdul:
+        assert hdul[0].header["PIPETAG"] == metrics["PIPETAG"]
         assert hdul[0].header["INSTPSHA"] == resolve_profile(name="t80s").sha256
         table = hdul["POLFRAME"]
         assert list(table.data["product_path"]) == [str(archive / "a_proc.fits.fz")] * 3
@@ -709,6 +742,7 @@ def test_sequence_product_points_at_the_delivered_inputs(tmp_path):
     second = _json(deliver_night(night, settings))
     (sequence,) = second["sequences"]
     assert sequence["uuid"] is None and sequence["current_uuid"] == "pol-1"
+    assert set(sequence["metrics"].values()) == {None}
     assert fits.getheader(archive / "polarimetry" / "obj_r_a_pol.fits")["PRODUUID"] == "pol-1"
 
 
@@ -988,6 +1022,8 @@ def test_frozen_check(monkeypatch, replies, shas, problem):
     monkeypatch.setattr(delivery.robo43, "git_sha", lambda: "abc1234")
     problems = code_problems(shas)
     assert (problems == []) if problem is None else (problem in "; ".join(problems))
+    # The same command decides the ``.dirty`` of PIPEVER.
+    assert delivery._git.calls[0] == delivery.robo43.CODE_STATUS_ARGS
 
 
 def test_tag_release_creates_an_absent_tag_and_pushes_it(monkeypatch):

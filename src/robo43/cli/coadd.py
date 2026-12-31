@@ -503,7 +503,7 @@ def _run(args: argparse.Namespace) -> int:
     _write_status(outdir, rows)
     params = {
         "created": datetime.now(UTC).isoformat(timespec="seconds"),
-        "robo43_version": robo43.__version__,
+        "robo43_version": robo43.pipeline_version(),
         "config_hash": settings.config_hash(),
         "coadd_settings": dataclasses.asdict(settings.coadd),
         "astrometry_rms_max_arcsec": rms_max,

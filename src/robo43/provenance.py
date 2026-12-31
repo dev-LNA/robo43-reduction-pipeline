@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import os
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from importlib.resources import as_file, files
 from importlib.resources.abc import Traversable
@@ -24,12 +25,18 @@ if TYPE_CHECKING:
     from robo43.config import Settings
 
 __all__ = [
+    "PIPELINE_NAME",
     "apply_cards",
+    "identity_cards",
     "package_data_dir",
     "package_data_path",
+    "pipeline_mode",
     "provenance_cards",
     "sha256_file",
 ]
+
+#: Card ``PIPENAME``.
+PIPELINE_NAME = "robo43"
 
 #: Kept alive for the life of this process so materialised paths from
 #: :func:`package_data_path` remain valid for the external tools that use
@@ -70,19 +77,40 @@ def sha256_file(path: str | os.PathLike[str], *, chunk: int = 1 << 20) -> str:
     return digest.hexdigest()
 
 
-def provenance_cards(settings: Settings) -> list[tuple[str, Any, str]]:
+def pipeline_mode(header: Mapping[str, Any]) -> str:
+    """The robo43 module a frame feeds (card ``PIPEMODE``): ``photometry`` or ``polarimetry``.
+
+    ``polarimetry`` when the header has the usable waveplate position the polarimetry stage takes
+    frames by (:func:`robo43.polarimetry.sequences.has_waveplate_position`); ``INSTMODE`` is not
+    used, so the card always names the module that processes the frame.
+    """
+    from robo43.polarimetry.sequences import has_waveplate_position
+
+    return "polarimetry" if has_waveplate_position(header) else "photometry"
+
+
+def identity_cards(mode: str | None = None) -> list[tuple[str, Any, str]]:
+    """``PIPENAME``, ``PIPEMODE`` (when ``mode`` is given), ``PIPEVER`` and ``PIPEGIT``."""
+    cards: list[tuple[str, Any, str]] = [("PIPENAME", PIPELINE_NAME, "pipeline name")]
+    if mode is not None:
+        cards.append(("PIPEMODE", mode, "pipeline module"))
+    cards.append(("PIPEVER", robo43.pipeline_version(), "pipeline version"))
+    git_sha = robo43.git_sha()
+    if git_sha is not None:
+        cards.append(("PIPEGIT", git_sha, "git SHA"))
+    return cards
+
+
+def provenance_cards(
+    settings: Settings, mode: str | None = None
+) -> list[tuple[str, Any, str]]:
     """Build the ``PIPE*`` header cards that trace a product to its origin.
 
     A value that cannot be determined -- currently only ``PIPEGIT`` when the
     checkout is not a git work tree -- is omitted entirely, never written as
     a sentinel.
     """
-    cards: list[tuple[str, Any, str]] = [
-        ("PIPEVER", robo43.__version__, "pipeline version"),
-    ]
-    git_sha = robo43.git_sha()
-    if git_sha is not None:
-        cards.append(("PIPEGIT", git_sha, "git SHA"))
+    cards = identity_cards(mode)
     cards.append(("PIPECFG", settings.config_hash(), "config hash"))
     cards.append(
         ("PIPEDATE", datetime.now(UTC).isoformat(timespec="seconds"), "UTC of reduction")

@@ -24,6 +24,7 @@ from robo43.exceptions import CalibrationError
 from robo43.io.fits_io import write_fits
 from robo43.products.dq import DQ, DQ_DTYPE, dq_bintable, dq_summary
 from robo43.products.versioning import master_uuid, new_uuid, superseded_root, write_versioned
+from robo43.provenance import identity_cards
 
 logger = logging.getLogger(__name__)
 
@@ -128,6 +129,8 @@ class MaskSet:
         uid = new_uuid()
         old = master_uuid(path) if path.is_file() else None
         for header in (primary.header, dq_hdu.header):
+            for name, value, comment in identity_cards("calibration"):
+                header.setdefault(name, (value, comment))
             header["PRODUUID"] = (uid, "uuid4 of this master")
             if old is not None:
                 header["PRODSUPR"] = (old, "replaced PRODUUID")

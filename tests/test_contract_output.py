@@ -16,7 +16,9 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 from astropy.io import fits
+from astropy.table import Table
 
+import robo43
 import robo43.cli.reduce as cli_reduce
 from robo43.astrometry.wcs_header import mark_unsolved
 from robo43.calib.masks import build_mask
@@ -25,6 +27,7 @@ from robo43.cli.astrometry import _failure_code
 from robo43.cli.main import main
 from robo43.config import CalibSettings
 from robo43.io.fits_io import raw_file_name
+from robo43.products.catalog import CatalogMetrics, build_catalog_file
 from robo43.products.failflag import FAILFLAG_BITS, FailFlag, flag_names, status_from_flags
 from robo43.products.manifest import build_manifest
 from robo43.products.mef import ReducedProduct
@@ -143,6 +146,45 @@ def test_reduce_stamps_identity_cards_and_status(night):
     assert (row["status"], int(row["failflag"])) == ("degraded", header["FAILFLAG"])
     assert row["produuid"] == header["PRODUUID"] and row["supersedes"] == ""
     assert row["rawpath"] == str(raw / "a.fits")
+
+
+@pytest.mark.parametrize(
+    ("cards", "mode"),
+    [
+        ({}, "photometry"),
+        ({"INSTMODE": "PHOTOPOLARIMETRY"}, "photometry"),  # the label alone does not count
+        ({"INSTMODE": "PHOTOMETRY", "LAMINA": "L2"}, "polarimetry"),  # the waveplate does
+    ],
+)
+def test_product_catalogue_and_manifest_name_the_pipeline(night, cards, mode):
+    raw, out = night
+    for key, value in cards.items():
+        fits.setval(raw / "a.fits", key, value=value)
+    assert _reduce(raw, out) == 0
+    product = out / "a_proc.fits"
+    header = fits.getheader(product, "SCI")
+    expected = ("robo43", mode, robo43.pipeline_version())
+    assert (header["PIPENAME"], header["PIPEMODE"], header["PIPEVER"]) == expected
+    assert "PIPETAG" not in header
+
+    header["PIPETAG"] = "deliver/abc1234"
+    catalog = build_catalog_file(
+        Table(
+            {name: np.zeros(1) for name in ("NUMBER", "FLAGS", "IMAFLAGS_ISO", "NIMAFLAGS_ISO")}
+        ),
+        CatalogMetrics(), sci_header=header, image_shape=(8, 8), diameters=(1.5,), scale=0.5,
+        flux_unit="electron",
+    )[0].header
+    # The catalogue is a photometry product; it names the code of its parent.
+    assert catalog["PIPEMODE"] == "photometry"
+    for key in ("PIPENAME", "PIPEVER", "PIPETAG", "PIPECFG"):
+        assert catalog[key] == header[key]
+
+    entry = _manifest(build_manifest(out))
+    metrics = entry["frames"][0]["metrics"]
+    assert (metrics["PIPENAME"], metrics["PIPEMODE"], metrics["PIPEVER"]) == expected
+    assert metrics["PIPETAG"] is None
+    assert entry["pipeline"]["version"] == expected[2] and "module" not in entry["pipeline"]
 
 
 @pytest.mark.parametrize(
@@ -343,6 +385,19 @@ def test_masters_carry_a_uuid_and_are_kept_when_replaced(tmp_path):
 
 
 # --------------------------------------------------------------------------- astrometry
+
+def test_masters_name_the_pipeline_as_calibration(tmp_path):
+    dp.write_masters(tmp_path / "calib", bias_inputs=["b.fits"], flat_inputs=["f.fits"])
+    for name, hdu in (
+        ("master_bias.fits", 0), ("master_flat_R_sky.fits", 0), ("mask.fits", 0),
+        ("mask.fits", "DQ"),
+    ):
+        header = fits.getheader(tmp_path / "calib" / name, hdu)
+        assert (header["PIPENAME"], header["PIPEMODE"]) == ("robo43", "calibration")
+        assert header["PIPEVER"] == robo43.pipeline_version() and "PIPETAG" not in header
+    for master in _manifest(build_manifest(tmp_path))["masters"]:
+        assert master["metrics"]["PIPEMODE"] == "calibration"
+
 
 
 def _solve_fails(product: Path, tmp_path: Path, *extra: str) -> int:

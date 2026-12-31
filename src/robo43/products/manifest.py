@@ -40,8 +40,10 @@ from robo43.provenance import sha256_file
 __all__ = [
     "MANIFEST_ARCHIVE",
     "MANIFEST_NAME",
+    "MASTER_CARDS",
     "METRIC_CARDS",
     "SCHEMA",
+    "SEQUENCE_CARDS",
     "archive_manifest",
     "build_manifest",
     "write_manifest",
@@ -57,7 +59,8 @@ MANIFEST_ARCHIVE = "manifests"
 #: Header cards of contract section 4 copied into each frame entry's ``metrics``.
 METRIC_CARDS: tuple[str, ...] = (
     # reduction
-    "PIPEVER", "PIPEGIT", "PIPECFG", "PIPEDATE", "INSTPROF", "INSTPVER", "INSTPSHA", "MEDRAW",
+    "PIPENAME", "PIPEMODE", "PIPEVER", "PIPEGIT", "PIPETAG", "PIPECFG", "PIPEDATE",
+    "INSTPROF", "INSTPVER", "INSTPSHA", "MEDRAW",
     "MEDBIAS", "MEDDARK", "MEDFLAT", "MEDCOSM", "GAINVAL", "GAINSRC", "GAINRN", "OSCANLVL",
     "TRIMREG", "DARKMETH", "DARKSCL", "CRREJ", "CRNPIX", "CRFRAC", "CALFBACK", "BUNIT",
     # astrometry
@@ -79,6 +82,13 @@ METRIC_CARDS: tuple[str, ...] = (
     *(f"APCORE{i}" for i in range(1, 6)),
     "APCORN", "APCORMT",
 )
+
+#: Provenance cards in the ``metrics`` of a sequence entry and of a master entry.
+SEQUENCE_CARDS: tuple[str, ...] = (
+    "PIPENAME", "PIPEMODE", "PIPEVER", "PIPEGIT", "PIPETAG", "PIPECFG", "PIPEDATE", "POLCFG",
+    "INSTPSHA",
+)
+MASTER_CARDS: tuple[str, ...] = ("PIPENAME", "PIPEMODE", "PIPEVER", "PIPEGIT")
 
 _MASTER_PATTERNS: tuple[tuple[str, str], ...] = (
     ("master_bias.fits", "bias"),
@@ -285,8 +295,10 @@ def _frame_entry(
     metric_headers = (cat_header, header, legacy)
     metrics: dict[str, Any] = {}
     for key in METRIC_CARDS:
+        # The catalogue says ``photometry``; a frame's module is what its product says.
+        sources = (header,) if key == "PIPEMODE" else metric_headers
         metrics[key] = next(
-            (_json_value(h[key]) for h in metric_headers if key in h), None
+            (_json_value(h[key]) for h in sources if key in h), None
         ) if product is not None else None
 
     rawfile = (
@@ -449,6 +461,7 @@ def _master_entry(
         "n_cold": n_cold,
         "frac_cold": frac_cold,
         "inputs": [{"rawfile": k, "accepted": v} for k, v in sorted(inputs.items())],
+        "metrics": {key: _card(primary, key) for key in MASTER_CARDS},
     }
 
 
@@ -522,6 +535,7 @@ def _sequence_entry(path: Path) -> dict[str, Any]:
         "status": status,
         "failflag": flags,
         "fail_bits": flag_names(flags),
+        "metrics": {key: _card(header, key) for key in SEQUENCE_CARDS},
     }
 
 
@@ -553,6 +567,7 @@ def _attempt_entry(row: Mapping[str, str], current: str | None) -> dict[str, Any
         "status": "failed",
         "failflag": flags,
         "fail_bits": flag_names(flags),
+        "metrics": dict.fromkeys(SEQUENCE_CARDS),
     }
 
 
@@ -719,7 +734,7 @@ def build_manifest(
         "complete": True,
         "pipeline": {
             "name": "robo43",
-            "version": _common(headers, "PIPEVER") or robo43.__version__,
+            "version": _common(headers, "PIPEVER") or robo43.pipeline_version(),
             "git": _common(headers, "PIPEGIT") or robo43.git_sha(),
             "config_hash": _common(headers, "PIPECFG") or info.get("config_hash"),
             "instrument_profile": info.get("instrument_profile") or _common(headers, "INSTPROF"),

@@ -1,6 +1,6 @@
 # robo43 → lnapgdb processed-data contract
 
-Version 1.8 (draft for implementation), 2026-12-30; 1.1 adds lnapgdb's review: `RA_deg`/`DEC_deg`,
+Version 1.9 (draft for implementation), 2026-12-30; 1.1 adds lnapgdb's review: `RA_deg`/`DEC_deg`,
 uniform flux unit, manifest `source_schema`; 1.2 fixes the PSF columns (per-frame PSF at detected
 positions; per-night forced PSF stays in relphot for now); 1.3 adds `manifests/`, `ORCMB`/`ORREJ`, RAWFILE
 from the raw header's `FILENAME` card; 1.4 makes the calibration invertible from the product alone
@@ -23,7 +23,11 @@ when `processed_pinned` cannot be read (§6.7; `file_state` `superseded`, `moved
 `warnings`), `db run --reprocess-queue` processes what `processed_reproc` asks for (§6.12), raw
 files listed in `raw_problem` are not selected (§8) and are left out of every master `robo43 reduce` builds when a database is
 configured, and `db init` / `db ingest` are removed, so
-robo43 writes no table (no column changes). Decided by the user: robo43 delivers files;
+robo43 writes no table (no column changes); 1.9 names the code behind every product: cards
+`PIPENAME`, `PIPEMODE` and `PIPETAG`, `PIPEVER` from the release tags instead of the package
+version, the same in the manifest (frame `metrics`, and new `metrics` on sequence and master
+entries), and the request for a pipeline-version table (§4.0, §8a; no column changes). Decided by
+the user: robo43 delivers files;
 lnapgdb loads them and is the only writer of processed, calibration and photometry rows. robo43
 only reads: `primary_table` to select frames and the loader's tables of §8. One batch = one delivered night (or run), closed by
 its manifest; robo43 calls lnapgdb's loader (working name `load-processed <manifest>`) once,
@@ -91,7 +95,7 @@ contract.
   "complete": true,
   "frozen": true,
   "delivery": {"tag": "deliver/c344964", "staging_dir": "/abs/<staging_root>/t80s/20251107"},
-  "pipeline": {"name": "robo43", "version": "0.2.0.dev0", "git": "c344964",
+  "pipeline": {"name": "robo43", "version": "0.6.0.post3+gc344964", "git": "c344964",
                "config_hash": "99ad2f5a12cc2f2b", "instrument_profile": "t80s",
                "profile_version": "…"},
   "run": {"started_utc": "…", "finished_utc": "…", "host": "…",
@@ -128,7 +132,9 @@ untouched and the loader changes nothing for them (a refused polarimetry sequenc
 `lost` and `staged`).
 
 `pipeline.config_hash` is the most common `PIPECFG` among the run's products; each frame's own
-`metrics.PIPECFG` is authoritative when they differ.
+`metrics.PIPECFG` is authoritative when they differ. `pipeline.version` and `pipeline.git` are
+likewise the most common `PIPEVER` and `PIPEGIT` (§4.0). There is no `pipeline.module`: one night
+can hold both imaging and polarimetry frames, so the module is per entry (`metrics.PIPEMODE`).
 
 `source_schema` is the lnapgdb schema the raw frames were selected from (dev / cyc / prod;
 `settings.db.schema_raw` of the run, `null` for a run that did not select from lnapgdb); the loader
@@ -140,7 +146,10 @@ writes into the matching schema.
 (readout-mode key), `config_key` (CALSUB), `night`, `source_nights` [YYYYMMDD…],
 `reused` (an existing master copied instead of built), `n_combine`, `n_rejected`,
 `comb_method`, `gain_e_adu`, `read_noise_e`, `oscan_level`, `n_cold`, `frac_cold`,
-`inputs`: [{"rawfile": "<primary_table FILENAME>", "accepted": true}].
+`inputs`: [{"rawfile": "<primary_table FILENAME>", "accepted": true}],
+`metrics`: {`PIPENAME`, `PIPEMODE`, `PIPEVER`, `PIPEGIT`} of the code that built the master (null
+for one built before 1.9, which may be reused for later nights). The top-level `pipeline` block
+and `delivery.tag` describe the run, not a reused master.
 Masters are archived as lossless fz (float images GZIP_2 without quantisation, integer images
 RICE_1, tables unchanged) named `<name>.<first 8 of its sha256>.fits.fz`, made once in staging
 when the master is built. That file's name and sha256 are what `path` / `sha256` here and the
@@ -164,7 +173,9 @@ uuid|null, "config": path, "profile": path} or null,
 when there is none),
 `catalog`: {"path", "uuid", "sha256", "n_sources"} or null,
 `masters`: {"bias": uuid|null, "dark": …, "flat": …, "mask": …},
-`metrics`: the product's header metrics listed in §4 (flat key → value; null when absent).
+`metrics`: the product's header metrics listed in §4 (flat key → value; null when absent),
+including `PIPENAME`, `PIPEMODE`, `PIPEVER`, `PIPEGIT`, `PIPETAG`. `metrics.PIPEMODE` is the
+frame's own (its `SCI` header), not the catalogue's.
 
 ### 2.3 Polarimetry sequence entry
 One entry per sequence product under the night's `polarimetry/`, failed ones included, and one per
@@ -175,7 +186,9 @@ this run), `instrume`, `object`, `filter`, `channel` (int or null), `retarder` (
 `positions` [int, one per frame in time order], `n_frames`,
 `frames`: [{"rawfile", "product_uuid", "position", "psi_deg"}] (every input of the sequence; `used`
 in `POLFRAME` says which were measured), `beam_dx`, `beam_dy`, `beam_scatter`, `n_pairs`,
-`theta0_deg`, `status` (ok|failed), `failflag` (bits 24-31 of §3), `fail_bits`, and `config`,
+`theta0_deg`, `status` (ok|failed), `failflag` (bits 24-31 of §3), `fail_bits`, `metrics`
+({`PIPENAME`, `PIPEMODE`, `PIPEVER`, `PIPEGIT`, `PIPETAG`, `PIPECFG`, `PIPEDATE`, `POLCFG`,
+`INSTPSHA`}; all null when the attempt wrote nothing), and `config`,
 `polarimetry_config`, `profile` (the kept settings and profile, §6.8).
 
 * A sequence that failed has a product with empty `POLSRC`/`POLAPER`/`POLPOS`, listed with
@@ -236,8 +249,30 @@ In a delivered `_proc.fits.fz` the primary HDU is empty and the product's header
 extension (HDU 1), which `ERR`, `DQ`, `WEIGHT`, `CATALOG` and `CATFLAGS` follow. Read by
 extension name. `_proc.fits` below means this product.
 
+### 4.0 Which code made a product (1.9)
+
+| card | type | meaning |
+|---|---|---|
+| `PIPENAME` | str | `robo43` |
+| `PIPEMODE` | str | the robo43 module whose products the file is or feeds: `photometry`, `polarimetry` or `calibration` (masters) |
+| `PIPEVER` | str | release version from the git tags `vX.Y.Z`: `0.6.0` on the tagged commit; `0.6.0.post3+gc344964` three commits after it; `.dirty` ends the local part when `src/` or `pyproject.toml` had uncommitted changes, untracked files included (the test of §6.9; `0.6.0+dirty` on the tagged commit). The package version where git cannot tell. Products made before 1.9 say `0.2.0.dev0`, which does not identify their code (`PIPEGIT` does) |
+| `PIPEGIT` | str | short git SHA of the running code (absent when not a checkout) |
+| `PIPETAG` | str | the delivery tag, `deliver/<short sha>` (§6.9). Written by the delivery step only; absent in staging, with `delivery.tag` off, with `--allow-unfrozen`, and on masters |
+
+`PIPEMODE` of a frame is `polarimetry` when its raw header has the usable waveplate position the
+polarimetry stage takes frames by (Cam1 `LAMINA` `L0`-`LF` or `LAM-POS` 0-15; SPARC4 `WPSEL`
+`L2`/`L4` with `WPPOS` 1-16), else `photometry`. `INSTMODE` is not used, so the card names the
+module that processed the frame even where `INSTMODE` is mislabelled. A catalogue is
+always `photometry`, also when its parent frame is `polarimetry`; a sequence product is
+`polarimetry`; a master is `calibration`.
+
+Masters carry `PIPENAME`, `PIPEMODE`, `PIPEVER` and `PIPEGIT`, written when they are built (not
+`PIPECFG`; never `PIPETAG`, since a sealed master is not rewritten).
+
 ### 4.1 Every product (`_proc.fits` SCI header; mirrored on `_cat.fits` primary header)
-Existing: `PIPEVER`, `PIPEGIT`, `PIPECFG`, `PIPEDATE`, `INSTPROF`, `INSTPVER`, reduction cards
+`PIPENAME`, `PIPEMODE`, `PIPEVER`, `PIPEGIT`, `PIPETAG` (§4.0; on the catalogue `PIPEMODE` is
+`photometry`, the others are its parent's).
+Existing: `PIPECFG`, `PIPEDATE`, `INSTPROF`, `INSTPVER`, reduction cards
 (`MEDRAW`, `MEDBIAS`, `MEDDARK`, `MEDFLAT`, `GAINVAL`, `GAINSRC`, `GAINRN`, `OSCANLVL`,
 `TRIMREG`, `DARKMETH`, `CRNPIX`, `CRFRAC`, `CALFBACK`, `BUNIT`, …), astrometry cards (§4.2).
 
@@ -257,7 +292,7 @@ New ★:
 | `BIASFIL`, `DARKFIL`, `FLATFIL`, `MASKFIL` | str | basename (existing; with delivery on, of the archived fz file, §2.1), plus `CALSUB` (existing) for the config subdirectory |
 | `NBADCOL` | int | number of the instrument profile's static defective-column segments flagged `BAD_COLUMN` (§5); absent when the profile lists none or the frame shape does not match it |
 
-Masters carry `PRODUUID` and the existing `IMCMBnnn` / `IMREJnnn` input lists.
+Masters carry `PRODUUID`, the existing `IMCMBnnn` / `IMREJnnn` input lists and the cards of §4.0.
 
 ### 4.2 Astrometry
 On success (existing): WCS + SIP, `ASTRSOLV = T`, `ASTRRMS` (″), `ASTRNMAT`, `ASTRNSRC`,
@@ -416,7 +451,9 @@ and the binary tables `POLSRC`, `POLAPER`, `POLFRAME`, `POLPOS`. Pixel coordinat
 |---|---|
 | `PRODUUID`, `PRODSUPR` | uuid4 of this version; the delivered version it replaced (absent for a first version; the replaced file is deleted or, if released, moved, §6.7) |
 | `PROCSTAT`, `STATUS`, `FAILFLAG` | `ok`/`failed`, the same in capitals, §3 bits |
-| `PIPEVER`, `PIPEGIT`, `PIPECFG`, `PIPEDATE`, `POLCFG` | as §4.1; `POLCFG` hashes `[polarimetry]` + `PIPECFG` |
+| `PIPENAME`, `PIPEMODE`, `PIPEVER`, `PIPEGIT` | as §4.0; `PIPEMODE` = `polarimetry` |
+| `PIPETAG` | as §4.0, added at delivery |
+| `PIPECFG`, `PIPEDATE`, `POLCFG` | as §4.1; `POLCFG` hashes `[polarimetry]` + `PIPECFG` |
 | `INSTPROF`, `INSTPVER`, `TELESCOP`, `INSTRUME` | from the inputs |
 | `INSTPSHA` | as §4.1, added at delivery |
 | `NIGHT`, `OBJECT`, `FILTER`, `CHANNEL`, `RETARDER`, `EXPTIME`, `BINNING`, `RA`, `DEC` | sequence context (`EXPTIME`, `RA`, `DEC`: one frame's; per frame in `POLFRAME`) |
@@ -556,7 +593,8 @@ A failed attempt never replaces a product whose `STATUS` is `OK` (§1, §2.3).
 9. **Frozen code.** robo43 delivers only when its source tree has no uncommitted change, every
    product was made by the running commit, and that commit is on a branch of `origin`. It then
    creates the annotated tag `deliver/<short sha>` (when absent) and pushes it, and delivers
-   nothing if the push fails. `--allow-unfrozen` (tests and development) delivers anyway, without a
+   nothing if the push fails. The tag is then written as `PIPETAG` into every delivered product,
+   catalogue and sequence (not masters), and into their manifest `metrics`. `--allow-unfrozen` (tests and development) delivers anyway, without a
    tag, and marks the manifest `"frozen": false`.
 10. **Delivered files are final.** Each manifest's `path` and `sha256` describe a file exactly as
    it stays on disk until a later delivery replaces it (a moved file keeps its bytes). Anything else that changes a delivered file
@@ -564,6 +602,7 @@ A failed attempt never replaces a product whose `STATUS` is `OK` (§1, §2.3).
    (Pre-contract nights such as T80S 20261026, compressed by relphot's own scripts, are not
    deliveries under this contract.)
 11. **What lnapgdb is asked to store**, per delivered product (frame, catalogue and sequence):
+   the pipeline version row of §8a, and
    `PIPEGIT`, `PIPECFG` and the paths of its configuration and profile snapshots (`config`,
    `profile`, and `polarimetry_config` for sequences; a catalogue's are its frame product's),
    together with `path` and `sha256`. These are what allow a superseded product to be made again
@@ -606,3 +645,20 @@ All in the schema of the raw tables; robo43 writes none of them.
 | `raw_problem` | `raw_path`, `status` | `db list` / `db run` leave out `suspect` and `corrupted` raw files and log how many; every master built by `robo43 reduce` (run by `db run` or by hand) leaves out such bias, dark and flat frames when a database is configured (`db.url` or `ROBO43_DB_URL`; table in `db.schema_raw`), logging each one; masters already made are reused unchanged; `cleared` ones are selected and used | nothing is left out (warning; one INFO line when `reduce` has no database configured) |
 | `processed_reproc` | `id`, `kind`, `rawpath`, `raw_id`, `uuid`, `night`, `instrume`, `requested_at`, `status` | `--reprocess-queue` (§6.12) | error |
 | `processed_pinned` | `produuid`, `cat_uuid` | delivery (§6.7) | every replaced file is kept (error in the log) |
+
+## 8a. Requested of lnapgdb (1.9): a pipeline-version table
+
+lnapgdb designs the table; robo43 supplies every value in the manifest and the headers and never
+writes it.
+
+* One row per distinct (`PIPENAME`, `PIPEMODE`, `PIPEVER`, `PIPEGIT`, `PIPETAG`, `PIPECFG`,
+  `POLCFG`, `INSTPSHA`): pipeline name, module, version, commit, delivery tag, config hash,
+  polarimetry config hash (null except on sequences) and instrument profile sha.
+* With it the snapshot paths: `<archive_root>/configs/<PIPECFG>.toml`,
+  `<archive_root>/configs/pol-<POLCFG>.toml` and `<archive_root>/profiles/<INSTPSHA>.toml` (the
+  entry's `config`, `polarimetry_config`, `profile`).
+* The `processed_table`, catalogue, polarimetry-sequence and master rows point to it. Values:
+  frames from `frames[].metrics`; a catalogue from its frame's `metrics` with module
+  `photometry` (also in its own primary header); sequences from `sequences[].metrics`; masters
+  from `masters[].metrics`, where the tag, config hashes and profile sha are null.
+* Entries of products made before 1.9 have no `PIPENAME`, `PIPEMODE` or `PIPETAG`.

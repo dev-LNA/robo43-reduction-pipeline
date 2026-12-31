@@ -23,10 +23,10 @@ import numpy as np
 from astropy.io import fits
 from astropy.table import Column, Table
 
-import robo43
 from robo43.io.fits_io import write_fits
 from robo43.polarimetry.flags import SequenceFail
 from robo43.products.catalog import flux_tunit
+from robo43.provenance import identity_cards
 
 __all__ = [
     "APERTURE_COLUMNS",
@@ -94,7 +94,8 @@ POSITION_COLUMNS = (
 _HEADER_KEYS = (
     "INSTRUME", "NIGHT", "OBJECT", "FILTER", "CHANNEL", "RETARDER", "NPOS", "POSLIST",
     "BEAMDX", "BEAMDY", "BEAMSCAT", "NPAIRS", "THETA0", "POLSIGN", "QINST", "UINST",
-    "KMIN", "KMAX", "PIPEVER", "PIPEGIT", "PIPECFG", "POLCFG", "STATUS", "FAILFLAG",
+    "KMIN", "KMAX", "PIPENAME", "PIPEMODE", "PIPEVER", "PIPEGIT", "PIPECFG", "POLCFG",
+    "STATUS", "FAILFLAG",
 )
 
 #: Count units of the schemas and what they become for inputs left in ADU.
@@ -187,8 +188,8 @@ def _primary_header(meta: Mapping[str, Any]) -> fits.Header:
     cards = {str(key).upper(): value for key, value in meta.items()}
     if "POSITIONS" in cards:
         cards["POSLIST"] = cards.pop("POSITIONS")  # FITS keywords have 8 characters
-    cards.setdefault("PIPEVER", robo43.__version__)
-    cards.setdefault("PIPEGIT", robo43.git_sha())
+    for key, value, _comment in identity_cards("polarimetry"):
+        cards.setdefault(key, value)
     cards["FAILFLAG"] = int(cards.get("FAILFLAG", SequenceFail.OK))
     cards.setdefault("STATUS", "FAILED" if cards["FAILFLAG"] else "OK")
     header = fits.Header()
@@ -215,9 +216,10 @@ def write_sequence_product(
 
     ``meta`` maps header keywords (``INSTRUME``, ``NIGHT``, ...; ``POSITIONS`` is
     stored as ``POSLIST``) to values; ``None`` and non-finite values are omitted.
-    ``PIPEVER``, ``PIPEGIT``, ``FAILFLAG`` and ``STATUS`` are filled in when
-    absent.  The four tables may be astropy tables, mappings of columns or lists
-    of row dicts; missing columns are filled with NaN (floats), 0 or ''.
+    ``PIPENAME``, ``PIPEMODE``, ``PIPEVER``, ``PIPEGIT``, ``FAILFLAG`` and
+    ``STATUS`` are filled in when absent.  The four tables may be astropy tables,
+    mappings of columns or lists of row dicts; missing columns are filled with NaN
+    (floats), 0 or ''.
     """
     hdus: list[Any] = [fits.PrimaryHDU(header=_primary_header(meta))]
     for name, data, schema in (

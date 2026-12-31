@@ -459,7 +459,7 @@ def _build_metrics(
         cat_soft="photutils",
         cat_softv=photutils.__version__,
         cat_date=datetime.now(UTC).isoformat(timespec="seconds"),
-        pipe_ver=robo43.__version__,
+        pipe_ver=robo43.pipeline_version(),
         det_thrsh=ps.detect_thresh,
         det_minar=ps.detect_minarea,
         det_filt=kernel_desc,
