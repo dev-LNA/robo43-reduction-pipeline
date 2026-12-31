@@ -516,6 +516,7 @@ def _sequence_entry(path: Path) -> dict[str, Any]:
     flags = _int(header.get("FAILFLAG"))
     status = _card(header, "PROCSTAT") or str(_card(header, "STATUS") or "").lower() or None
     return {
+        "name": path.name,
         "uuid": uid,
         "path": str(path),
         "sha256": sha,
@@ -540,14 +541,16 @@ def _sequence_entry(path: Path) -> dict[str, Any]:
     }
 
 
-def _attempt_entry(row: Mapping[str, str], current: str | None) -> dict[str, Any]:
-    """A failed attempt that wrote nothing; ``current`` is the product that stays current."""
+def _attempt_entry(name: str, row: Mapping[str, str], current: str | None) -> dict[str, Any]:
+    """A failed attempt that wrote nothing; ``name`` is the file it would have written and
+    ``current`` the product that stays current."""
     flags = _int(row.get("failflag"))
 
     def number(key: str) -> float | None:
         return _number(row, key)
 
     return {
+        "name": name,
         "uuid": None,
         "path": None,
         "sha256": None,
@@ -599,7 +602,7 @@ def _sequence_entries(night_dir: Path) -> list[dict[str, Any]]:
             logger.error("cannot read sequence product %s: %s", path, exc)
     for name, row in attempts.items():
         current = entries.get(name, {}).get("uuid")
-        entries[name] = _attempt_entry(row, current)
+        entries[name] = _attempt_entry(name, row, current)
     return [entries[name] for name in sorted(entries)]
 
 

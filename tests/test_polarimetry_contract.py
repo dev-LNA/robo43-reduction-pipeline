@@ -264,7 +264,7 @@ def test_manifest_lists_sequences_failures_and_versions(tmp_path, monkeypatch):
     good, bad = entries["HD 1"], entries["lonely"]
     path = Path(rows["HD 1"]["product"])
     first = rows["HD 1"]["uuid"]
-    assert good["uuid"] == good["current_uuid"] == first
+    assert good["uuid"] == good["current_uuid"] == first and good["name"] == path.name
     assert good["path"] == str(path) and good["sha256"] == sha256_file(path)
     assert (good["instrume"], good["filter"], good["channel"], good["retarder"]) == (
         "cam1", "F2", None, "half",
@@ -305,6 +305,7 @@ def test_manifest_lists_sequences_failures_and_versions(tmp_path, monkeypatch):
     assert sha256_file(path) == sha and not (night / "superseded" / second).exists()
     entry = {e["object"]: e for e in _manifest(night)["sequences"]}["HD 1"]
     assert (entry["uuid"], entry["path"], entry["current_uuid"]) == (None, None, second)
+    assert entry["name"] == path.name
     assert (entry["status"], entry["fail_bits"]) == ("failed", ["PHOTOMETRY_FAILED"])
     assert (entry["instrume"], entry["retarder"], entry["n_frames"]) == ("cam1", "half", 8)
 
@@ -348,6 +349,7 @@ def test_unwritable_sequence_is_still_listed(tmp_path, monkeypatch):
     (entry,) = _manifest(night)["sequences"]
     assert (entry["uuid"], entry["current_uuid"], entry["status"]) == (None, None, "failed")
     assert entry["fail_bits"] == ["WRITE_FAILED"] and entry["object"] == "HD 1"
+    assert entry["name"] == Path(row["product"]).name == "hd1_F2_20260628_CAM1_000000_pol.fits"
 
 
 def _manifest(night):

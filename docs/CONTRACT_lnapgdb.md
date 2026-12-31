@@ -1,6 +1,6 @@
 # robo43 → lnapgdb processed-data contract
 
-Version 1.9 (draft for implementation), 2026-12-30; 1.1 adds lnapgdb's review: `RA_deg`/`DEC_deg`,
+Version 1.9.1 (draft for implementation), 2026-12-31; 1.1 adds lnapgdb's review: `RA_deg`/`DEC_deg`,
 uniform flux unit, manifest `source_schema`; 1.2 fixes the PSF columns (per-frame PSF at detected
 positions; per-night forced PSF stays in relphot for now); 1.3 adds `manifests/`, `ORCMB`/`ORREJ`, RAWFILE
 from the raw header's `FILENAME` card; 1.4 makes the calibration invertible from the product alone
@@ -27,7 +27,9 @@ robo43 writes no table (no column changes); 1.9 names the code behind every prod
 `PIPENAME`, `PIPEMODE` and `PIPETAG`, `PIPEVER` from the release tags instead of the package
 version, the same in the manifest (frame `metrics`, and new `metrics` on sequence and master
 entries), the request for a pipeline-version table (§4.0, §8a), and two PNG quick-view stamps of
-every delivered product (§1.1; manifest `stamps`, `superseded` kind `stamp`; no column changes).
+every delivered product (§1.1; manifest `stamps`, `superseded` kind `stamp`; no column changes);
+1.9.1 adds `name` to every sequence entry, so attempts that wrote nothing can be told apart
+(lnapgdb's request; §2.3).
 Decided by the user: robo43 delivers files;
 lnapgdb loads them and is the only writer of processed, calibration and photometry rows. robo43
 only reads: `primary_table` to select frames and the loader's tables of §8. One batch = one delivered night (or run), closed by
@@ -220,8 +222,10 @@ frame's own (its `SCI` header), not the catalogue's.
 One entry per sequence product under the night's `polarimetry/`, failed ones included, and one per
 attempt that wrote nothing.
 
-`uuid` (= the product's `PRODUUID`), `path`, `sha256`, `current_uuid` (the product current after
-this run), `instrume`, `object`, `filter`, `channel` (int or null), `retarder` (half|quarter),
+`name` (1.9.1: the product's file name, `<object>_<filter>_<first raw stem>_pol.fits`; also on an
+attempt that wrote nothing, where it is the file the attempt would have written and so tells two
+repeats of one star apart), `uuid` (= the product's `PRODUUID`), `path`, `sha256`, `current_uuid`
+(the product current after this run), `instrume`, `object`, `filter`, `channel` (int or null), `retarder` (half|quarter),
 `positions` [int, one per frame in time order], `n_frames`,
 `frames`: [{"rawfile", "product_uuid", "position", "psi_deg"}] (every input of the sequence; `used`
 in `POLFRAME` says which were measured), `beam_dx`, `beam_dy`, `beam_scatter`, `n_pairs`,
@@ -703,3 +707,11 @@ writes it.
   `photometry` (also in its own primary header); sequences from `sequences[].metrics`; masters
   from `masters[].metrics`, where the tag, config hashes and profile sha are null.
 * Entries of products made before 1.9 have no `PIPENAME`, `PIPEMODE` or `PIPETAG`.
+* lnapgdb's names (1.9.1, from lnapgdb; robo43 only reads them): table
+  `<schema>.processed_pipeline` (`pipeline_id`, `pipename`, `pipemode`, `pipever`, `pipegit`,
+  `pipetag`, `pipecfg`, `polcfg`, `instpsha`, `config_snapshot`, `polarimetry_config_snapshot`,
+  `profile_snapshot`, `first_manifest_uuid`, `first_seen_at`), unique over the eight values with
+  nulls not distinct; `pipeline_id` on `processed_table`, `processed_catalog`, `processed_master`
+  and `processed_polseq` (null for a master built before 1.9). The stamps are
+  `processed_table.thumb_{path,sha256,width,height}`, `preview_{…}`, `stamp_stretch`,
+  `stamp_orientation`, `stamp_file_state`.

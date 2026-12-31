@@ -750,6 +750,7 @@ def test_sequence_product_points_at_the_delivered_inputs(tmp_path):
     second = _json(deliver_night(night, settings))
     (sequence,) = second["sequences"]
     assert sequence["uuid"] is None and sequence["current_uuid"] == "pol-1"
+    assert sequence["name"] == "obj_r_a_pol.fits"
     assert set(sequence["metrics"].values()) == {None}
     assert fits.getheader(archive / "polarimetry" / "obj_r_a_pol.fits")["PRODUUID"] == "pol-1"
 
