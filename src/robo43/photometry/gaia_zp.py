@@ -103,6 +103,7 @@ if TYPE_CHECKING:
 
     from robo43.config import PhotometrySettings, Settings
     from robo43.instruments.profile import InstrumentProfile
+    from robo43.photometry.gaia_cache import GaiaCache
 
 logger = logging.getLogger(__name__)
 
@@ -452,8 +453,13 @@ def query_gaia_cone(
     gmax: float = 17.0,
     catalog: str = "vizier",
     timeout_s: float = 300.0,
+    store: GaiaCache | None = None,
 ) -> Table:
     """Cone search around ``(ra_deg, dec_deg)``, cached on disk under ``cache_dir``.
+
+    With ``store`` (and no ``query_fn``) the stars come from the persistent tiled
+    cache (:mod:`robo43.photometry.gaia_cache`) instead, which queries only the
+    tiles it does not hold yet; ``cache_dir`` is then not used.
 
     One query per rounded ``(ra, dec, radius, gmax)`` quadruple, so 45 frames
     of one field query the archive exactly once. ``query_fn`` defaults to a
@@ -464,6 +470,8 @@ def query_gaia_cone(
     whatever ``query_fn`` returns (see :func:`_apply_gmax_cut`), whether
     freshly fetched or read back from the cache.
     """
+    if store is not None and query_fn is None:
+        return _apply_gmax_cut(store.stars(ra_deg, dec_deg, radius_deg, gmax=gmax), gmax)
     cache_dir = Path(cache_dir)
     cache_dir.mkdir(parents=True, exist_ok=True)
     cache_path = cache_dir / f"{_cache_key(ra_deg, dec_deg, radius_deg, gmax)}.fits"
@@ -622,8 +630,15 @@ def xp_synthetic_mags(
     cache_key: str,
     generate_fn: Callable[[list[int]], Any] | None = None,
     timeout_s: float = 300.0,
+    store: GaiaCache | None = None,
 ) -> Table | None:
     """Gaia DR3 XP synthetic photometry in the JPLUS band ``band`` (path a).
+
+    With ``store`` (and no ``generate_fn``) the spectra come from the persistent
+    cache, which fetches the ones it lacks until ``timeout_s`` runs out and keeps
+    every batch it got; gaiaxpy then runs locally.  Only ids the store has an
+    answer for are cached here, so a spectrum not fetched yet is tried again by
+    the next frame instead of being recorded as missing.
 
     Lazily imports ``gaiaxpy``; returns ``None`` -- never raises -- whenever
     gaiaxpy is not installed, the archive query fails, ``band`` cannot be
@@ -648,6 +663,31 @@ def xp_synthetic_mags(
         return cached
 
     fn = generate_fn
+    answered: set[int] | None = None
+    if fn is None and store is not None:
+        try:
+            from gaiaxpy import PhotometricSystem, generate
+        except ImportError:
+            logger.info("gaiaxpy not installed; falling back to the Gaia G/BP/RP colour transform")
+            return cached
+        spectra, answered = store.xp_lookup(missing, deadline=time.monotonic() + timeout_s)
+        if not answered:
+            return cached
+        if spectra is None:
+            df = None
+        else:
+            try:
+                df = generate(
+                    spectra, photometric_system=PhotometricSystem.JPLUS,
+                    save_file=False, truncation=False,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "gaiaxpy failed on cached XP spectra (%s); falling back to colour transform",
+                    exc,
+                )
+                return cached
+        return _store_xp_mags(df, band, missing, answered, cached, cache_path)
     if fn is None:
         try:
             from gaiaxpy import PhotometricSystem, generate
@@ -676,17 +716,37 @@ def xp_synthetic_mags(
     finally:
         executor.shutdown(wait=False)
 
-    located = _gaiaxpy_mag_and_error(df, band)
-    if located is None:
-        logger.warning(
-            "could not find band %r in gaiaxpy output columns %s; falling back",
-            band,
-            list(df.columns),
-        )
-        return cached
+    return _store_xp_mags(df, band, missing, None, cached, cache_path)
 
-    got = np.asarray(df["source_id"], dtype=np.int64)
-    absent = np.setdiff1d(np.asarray(missing, dtype=np.int64), got)
+
+def _store_xp_mags(
+    df: Any,
+    band: str,
+    missing: list[int],
+    answered: set[int] | None,
+    cached: Table | None,
+    cache_path: Path,
+) -> Table | None:
+    """Add the synthetic magnitudes in ``df`` (``None``: no spectrum at all) to the
+    cache: NaN for requested ids without one -- of ``answered`` only, when given."""
+    if df is None:
+        got = np.zeros(0, dtype=np.int64)
+        located: tuple[np.ndarray, np.ndarray] | None = (np.zeros(0), np.zeros(0))
+    else:
+        located = _gaiaxpy_mag_and_error(df, band)
+        if located is None:
+            logger.warning(
+                "could not find band %r in gaiaxpy output columns %s; falling back",
+                band,
+                list(df.columns),
+            )
+            return cached
+        got = np.asarray(df["source_id"], dtype=np.int64)
+
+    asked = np.asarray(
+        missing if answered is None else [s for s in missing if s in answered], dtype=np.int64
+    )
+    absent = np.setdiff1d(asked, got)
     nans = np.full(absent.size, np.nan)
     out = Table()
     out["source_id"] = np.concatenate([got, absent])
@@ -711,6 +771,7 @@ def resolve_reference_mags(
     xp_generate_fn: Callable[[list[int]], Any] | None = None,
     xp_source_ids: set[int] | None = None,
     xp_timeout_s: float = 300.0,
+    store: GaiaCache | None = None,
 ) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None, np.ndarray | None, str]:
     """Reference magnitude per row of ``gaia``, chosen **per star**: (a) XP
     synthetic photometry where the star has it, (b) the colour transform
@@ -749,6 +810,7 @@ def resolve_reference_mags(
             cache_key=cache_key,
             generate_fn=xp_generate_fn,
             timeout_s=xp_timeout_s,
+            store=store,
         )
         if xp is not None:
             lookup = {
@@ -1523,6 +1585,7 @@ def calibrate_frame(
     cache_dir: Path,
     query_fn: QueryFn | None = None,
     xp_generate_fn: Callable[[list[int]], Any] | None = None,
+    store: GaiaCache | None = None,
 ) -> tuple[GaiaZeroPoint, Table]:
     """Full absolute-calibration pipeline for one already-measured frame.
 
@@ -1548,6 +1611,9 @@ def calibrate_frame(
     (``MAG_*_CAL = ZPSRC - 2.5 log10(FLUX_*)``) and ``BP_RP_ZP`` the Gaia colour
     the colour term used (NaN: none, the term is 0). ``MAG_CALIB`` is the
     calibrated ``MAG_AUTO``, whichever magnitude the fit was made on.
+
+    ``store``: the persistent Gaia cache (``photometry.gaia_cache_root``) the stars
+    and XP spectra come from; ``None`` queries one cone per run into ``cache_dir``.
     """
     ps = settings.photometry
     aper_idx = _resolve_aperture_index(ps)
@@ -1592,6 +1658,7 @@ def calibrate_frame(
             gmax=ps.gaia_gmax,
             catalog=ps.gaia_catalog,
             timeout_s=ps.gaia_query_timeout_s,
+            store=store,
         )
     except Exception as exc:
         # Both configured Gaia services failed (or the injected query_fn
@@ -1640,6 +1707,7 @@ def calibrate_frame(
         xp_generate_fn=xp_generate_fn,
         xp_source_ids=xp_source_ids,
         xp_timeout_s=ps.gaia_xp_timeout_s,
+        store=store,
     )
     if ref_mag is None:
         return unavailable, out

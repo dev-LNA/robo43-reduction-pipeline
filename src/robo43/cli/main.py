@@ -38,6 +38,7 @@ SUBCOMMAND_MODULES: tuple[str, ...] = (
     "astrometry",
     "coadd",
     "photometry",
+    "gaiacache",
     "polarimetry",
     "forced",
     "tilegain",

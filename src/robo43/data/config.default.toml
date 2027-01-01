@@ -104,6 +104,11 @@ gaia_xp_max_stars = 2000
 # request; on expiry the frame falls back to the Gaia G/BP/RP colour
 # transform exactly like any other XP failure.
 gaia_xp_timeout_s = 300.0
+# Root of the persistent, sky-tiled Gaia DR3 star and XP-spectrum cache shared
+# by every run (robo43.photometry.gaia_cache; fill it ahead with
+# `robo43 gaiacache`).  Empty: one cone query per run, cached in the run's
+# output directory.  Not part of PIPECFG.
+gaia_cache_root = ""
 # Reference stars fainter than this REFMAG never enter the zero-point fit,
 # per-tile offsets, or spatial ZP range -- only the bright, high-S/N end of
 # the cross-match drives the fit itself; REFMAG/REFMAGERR are still

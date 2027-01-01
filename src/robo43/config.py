@@ -36,6 +36,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "GAIA_CATALOGS",
+    "HASH_NEVER",
     "HASH_OMIT_IF_DEFAULT",
     "SCIENCE_SECTIONS",
     "SETTINGS_SECTIONS",
@@ -91,6 +92,10 @@ SCIENCE_SECTIONS: tuple[str, ...] = (
 #: Science keys added after products already existed, with the value they had implicitly before
 #: the key existed. ``Settings.config_hash`` leaves such a key out while it still has that value, so
 #: introducing it does not change ``PIPECFG`` of existing products; any other value is hashed.
+#: Keys of science sections that never enter ``PIPECFG``: where something is kept,
+#: not what is computed.
+HASH_NEVER: frozenset[tuple[str, str]] = frozenset({("photometry", "gaia_cache_root")})
+
 HASH_OMIT_IF_DEFAULT: dict[tuple[str, str], Any] = {
     ("calib", "gain_from_header"): True,
     # [polarimetry] is not in PIPECFG; these are left out of POLCFG the same way.
@@ -213,6 +218,11 @@ class PhotometrySettings:
     # gaiaxpy, subject to their own timeout.
     gaia_xp_max_stars: int = 2000
     gaia_xp_timeout_s: float = 300.0
+    # Root of the persistent, sky-tiled Gaia DR3 star and XP-spectrum cache
+    # (robo43.photometry.gaia_cache), shared by every run: a field is queried
+    # once, ever.  Empty: one cone query per run, cached in its output directory.
+    # Where the cache lives does not change a number, so it is not in PIPECFG.
+    gaia_cache_root: str = ""
     # Only reference stars brighter than this REFMAG feed the zero-point
     # fit, per-tile offsets, and spatial ZP range; REFMAG/REFMAGERR are
     # still written for every cross-matched source regardless of this cut.
@@ -679,7 +689,8 @@ class Settings:
         how many diagnostic PNGs were written -- are excluded, so two runs that
         produce identical pixels share a ``PIPECFG`` and the phase-8
         idempotency key does the right thing.  Keys in :data:`HASH_OMIT_IF_DEFAULT`
-        are left out while they keep their default value.
+        are left out while they keep their default value, keys in :data:`HASH_NEVER`
+        always.
         """
         blob = json.dumps(self.hashed_payload(), sort_keys=True, default=str)
         return hashlib.sha256(blob.encode()).hexdigest()[:16]
@@ -694,6 +705,9 @@ class Settings:
         for (section, key), default in HASH_OMIT_IF_DEFAULT.items():
             if isinstance(hashed.get(section), dict) and hashed[section].get(key) == default:
                 del hashed[section][key]
+        for section, key in HASH_NEVER:
+            if isinstance(hashed.get(section), dict):
+                hashed[section].pop(key, None)
         return hashed
 
     def polarimetry_config_hash(self) -> str:

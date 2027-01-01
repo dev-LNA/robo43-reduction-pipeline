@@ -26,6 +26,8 @@ dependencies = [
     # source actually needs splitting; photutils does not declare it itself.
     "scikit-image>=0.24",
     "astroquery>=0.4.10",
+    # Sky tiles of the persistent Gaia cache (robo43.photometry.gaia_cache).
+    "astropy-healpix>=1.0",
     "reproject>=0.14",
     "sewpy @ git+https://github.com/megalut/sewpy.git",
     "astrometry>=4.0",

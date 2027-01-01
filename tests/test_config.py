@@ -162,6 +162,7 @@ def test_gain_from_header_default_not_hashed():
     payload = settings.to_dict()
     expected = {name: payload[name] for name in SCIENCE_SECTIONS}
     del expected["calib"]["gain_from_header"]
+    del expected["photometry"]["gaia_cache_root"]  # HASH_NEVER
     blob = json.dumps(expected, sort_keys=True, default=str)
     pre_existing = hashlib.sha256(blob.encode()).hexdigest()[:16]
     assert settings.config_hash() == pre_existing

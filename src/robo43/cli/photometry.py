@@ -55,6 +55,7 @@ from robo43.memory import (
 from robo43.photometry import gaia_zp
 from robo43.photometry.apcor import aperture_correction
 from robo43.photometry.catalog import measure_sources, pixel_scale_arcsec
+from robo43.photometry.gaia_cache import GaiaCache
 from robo43.photometry.psf_stage import (
     PSF_COLUMNS,
     flag_psf_failures,
@@ -412,11 +413,19 @@ def _process_one(
             table = result.table
             if ps.abs_calibration and solved:
                 cache_dir = out_path.parent / gaia_zp.DEFAULT_GAIA_CACHE_DIRNAME
+                store = (
+                    GaiaCache(
+                        Path(ps.gaia_cache_root), catalog=ps.gaia_catalog,
+                        timeout_s=ps.gaia_query_timeout_s,
+                    )
+                    if ps.gaia_cache_root
+                    else None
+                )
                 try:
                     gzp, table = gaia_zp.calibrate_frame(
                         result.table, header=header, wcs=celestial, settings=settings,
                         profile=profile, gain_e_per_adu=gain, scale=scale,
-                        filter_name=filter_name, cache_dir=cache_dir,
+                        filter_name=filter_name, cache_dir=cache_dir, store=store,
                     )
                 except Exception as exc:
                     logger.warning("zero-point calibration failed for %s: %s", path, exc)
