@@ -10,3 +10,16 @@
 # Never /mnt/sto01 itself: /mnt/sto01/<instrument> holds raw data (e.g. /mnt/sto01/robo43).
 # 2026-12-30: /mnt/sto01 for now; to move to larger storage later, change this line.
 archive_root = "/mnt/sto01/processed"
+
+[db]
+loader_command = "/home/herpich/Dropbox/lnapgdb/deploy/bin/load-processed"
+
+[photometry]
+# Persistent sky-tiled Gaia DR3 star and XP-spectrum cache shared by every run
+# (robo43.photometry.gaia_cache); fill it ahead with `robo43 gaiacache`. Tiles a run
+# needs that are not cached yet are fetched once and kept. Not part of PIPECFG.
+gaia_cache_root = "/ssdsto1/data/gaia_cache"
+# 2027-01-01: XP off (ESA serves a spectrum in ~16 s), so every frame of a night uses the
+# same method, the Gaia G/BP/RP colour transform (ZPMETH gaia_phot), as 20250610 did.
+# Fill the XP cache ahead with `robo43 gaiacache --xp` before turning this back on.
+gaia_xp_timeout_s = 0
